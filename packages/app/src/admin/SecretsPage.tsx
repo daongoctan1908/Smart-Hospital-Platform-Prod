@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { Button, Title } from '@mantine/core';
+import { Alert, Button, Title } from '@mantine/core';
 import { showNotification } from '@mantine/notifications';
-import type { InternalSchemaElement } from '@medplum/core';
-import { deepClone, getElementDefinition } from '@medplum/core';
-import type { ProjectSetting } from '@medplum/fhirtypes';
+import type { InternalSchemaElement, WithId } from '@medplum/core';
+import { deepClone, getElementDefinition, OperationOutcomeError, preconditionFailed } from '@medplum/core';
+import type { Project, ProjectSetting } from '@medplum/fhirtypes';
 import { ResourcePropertyInput, useMedplum } from '@medplum/react';
 import type { FormEvent, JSX } from 'react';
 import { useEffect, useState } from 'react';
@@ -13,9 +13,8 @@ import { getProjectId } from '../utils';
 export function SecretsPage(): JSX.Element {
   const medplum = useMedplum();
   const projectId = getProjectId(medplum);
-  const projectDetails = medplum.get(`admin/projects/${projectId}`).read();
+  const project = medplum.readResource('Project', projectId).read();
   const [schemaLoaded, setSchemaLoaded] = useState(false);
-  const [secrets, setSecrets] = useState<ProjectSetting[] | undefined>();
 
   useEffect(() => {
     medplum
@@ -24,31 +23,70 @@ export function SecretsPage(): JSX.Element {
       .catch(console.log);
   }, [medplum]);
 
-  useEffect(() => {
-    if (projectDetails) {
-      setSecrets(deepClone(projectDetails.project.secret || []));
-    }
-  }, [medplum, projectDetails]);
-
-  if (!schemaLoaded || !secrets) {
+  if (!schemaLoaded) {
     return <div>Loading...</div>;
   }
 
+  return <ProjectSecretsForm key={projectId} project={project} />;
+}
+
+function ProjectSecretsForm({ project }: { readonly project: WithId<Project> }): JSX.Element {
+  const medplum = useMedplum();
+  const [secrets, setSecrets] = useState<ProjectSetting[]>(() => deepClone(project.secret ?? []));
+  const [version, setVersion] = useState(project.meta?.versionId);
+  const [saving, setSaving] = useState(false);
+  const [conflict, setConflict] = useState(false);
+  const [saveError, setSaveError] = useState<string>();
+
+  async function saveSecrets(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (saving || conflict) {
+      return;
+    }
+    if (!version) {
+      setSaveError('Reload this page before saving project secrets.');
+      return;
+    }
+
+    setSaving(true);
+    setSaveError(undefined);
+    try {
+      const updated = await medplum.patchResource(
+        'Project',
+        project.id,
+        [{ op: 'add', path: '/secret', value: secrets }],
+        {
+          headers: { 'If-Match': `W/"${version}"` },
+        }
+      );
+      setVersion(updated.meta?.versionId);
+      showNotification({ color: 'green', message: 'Saved' });
+    } catch (err) {
+      if (err instanceof OperationOutcomeError && err.outcome.id === preconditionFailed.id) {
+        setConflict(true);
+        setSaveError(
+          'This project changed after you opened Secrets. Reload the page and review the latest secrets before saving.'
+        );
+      } else {
+        setSaveError('Could not save project secrets. Check the secret name and value, then try again.');
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
-    <form
-      noValidate
-      autoComplete="off"
-      onSubmit={(e: FormEvent) => {
-        e.preventDefault();
-        medplum
-          .post(`admin/projects/${projectId}/secrets`, secrets)
-          .then(() => medplum.get(`admin/projects/${projectId}`, { cache: 'reload' }))
-          .then(() => showNotification({ color: 'green', message: 'Saved' }))
-          .catch(console.log);
-      }}
-    >
+    <form noValidate autoComplete="off" onSubmit={saveSecrets}>
       <Title>Project Secrets</Title>
       <p>Use project secrets to store sensitive information such as API keys or other access credentials.</p>
+      <p>
+        For Spaces, use <code>OPENAI_API_KEY</code> as the secret name and select the <code>string</code> value type.
+      </p>
+      {saveError && (
+        <Alert color="red" role="alert">
+          {saveError}
+        </Alert>
+      )}
       <ResourcePropertyInput
         property={getElementDefinition('Project', 'secret') as InternalSchemaElement}
         name="secret"
@@ -57,7 +95,9 @@ export function SecretsPage(): JSX.Element {
         onChange={setSecrets}
         outcome={undefined}
       />
-      <Button type="submit">Save</Button>
+      <Button type="submit" loading={saving} disabled={conflict}>
+        Save
+      </Button>
     </form>
   );
 }

@@ -24,6 +24,7 @@ import type { Interval } from '../../util/date';
 import { addMinutes, earliest, latest } from '../../util/date';
 import type { WithPath } from '../../util/withpath';
 import { copyPaths, getPath, withPath, withPaths } from '../../util/withpath';
+import type { Repository } from '../repo';
 import { makeOperationDefinition } from './definitions';
 import { alignmentFromParameters, findAlignedSlotTimes, isAlignedToGrid } from './utils/alignment';
 import { bufferTimeConflicts, overlappingIntervals } from './utils/find';
@@ -97,15 +98,17 @@ function parseSearchRange(start: string, end: string, occurrenceCount: number | 
 }
 
 // Internal implementation of $find logic
-async function handler(params: {
-  schedules: WithPath<Reference<Schedule> & { reference: string }>[];
-  healthcareService: Reference<HealthcareService> & { reference: string };
-  ignoreAppointment?: WithPath<Reference<Appointment> & { reference: string }>;
-  searchRange: Interval;
-  pageSize: number;
-  occurrenceCount?: number;
-}): Promise<Appointment[]> {
-  const ctx = getAuthenticatedContext();
+export async function findAvailableAppointments(
+  repo: Repository,
+  params: {
+    schedules: WithPath<Reference<Schedule> & { reference: string }>[];
+    healthcareService: Reference<HealthcareService> & { reference: string };
+    ignoreAppointment?: WithPath<Reference<Appointment> & { reference: string }>;
+    searchRange: Interval;
+    pageSize: number;
+    occurrenceCount?: number;
+  }
+): Promise<Appointment[]> {
   const { searchRange, pageSize, occurrenceCount } = params;
 
   // A series is checked over the same range in each later week, widened by the hour a DST
@@ -120,11 +123,11 @@ async function handler(params: {
 
   const ignoreAppointment = params.ignoreAppointment;
   const [schedules, allSlotsByRange, healthcareService, ignoredAppointment] = await Promise.all([
-    ctx.repo.readReferences(params.schedules).then((schedules) => copyPaths(params.schedules, schedules)),
+    repo.readReferences(params.schedules).then((schedules) => copyPaths(params.schedules, schedules)),
     Promise.all(
       requestedRanges.map((range, idx) =>
         slotsOverlappingInterval(
-          ctx.repo,
+          repo,
           params.schedules,
           range,
           // The caller never sent a later week's bounds, so name them.
@@ -134,14 +137,14 @@ async function handler(params: {
         )
       )
     ),
-    ctx.repo.readReference<HealthcareService>(params.healthcareService).catch((err) => {
+    repo.readReference<HealthcareService>(params.healthcareService).catch((err) => {
       if (err instanceof OperationOutcomeError && isNotFound(err.outcome)) {
         throw new OperationOutcomeError(badRequest('HealthcareService not found'));
       }
       throw err;
     }),
     ignoreAppointment
-      ? ctx.repo.readReference<Appointment>(ignoreAppointment).catch((err) => {
+      ? repo.readReference<Appointment>(ignoreAppointment).catch((err) => {
           if (err instanceof OperationOutcomeError && isNotFound(err.outcome)) {
             throw new OperationOutcomeError(badRequest('Appointment not found', getPath(ignoreAppointment)));
           }
@@ -158,7 +161,7 @@ async function handler(params: {
   const slotsByRange = allSlotsByRange.map((slots) => slots.filter((slot) => !ignoredSlotIds.has(slot.id)));
 
   const parameterGroup = await getSchedulingParametersGroup(
-    ctx.repo,
+    repo,
     schedules,
     withPath(healthcareService, 'Parameters.service-type-reference')
   );
@@ -408,7 +411,7 @@ export async function appointmentFindHandler(req: FhirRequest): Promise<FhirResp
 
   const searchRange = parseSearchRange(params.start, params.end, occurrenceCount);
 
-  const appointments = await handler({
+  const appointments = await findAvailableAppointments(getAuthenticatedContext().repo, {
     searchRange,
     pageSize,
     healthcareService: { reference: params['service-type-reference'] },

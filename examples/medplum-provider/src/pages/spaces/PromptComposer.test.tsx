@@ -18,6 +18,8 @@ import { PromptComposer } from './PromptComposer';
 const whisper = vi.hoisted(() => ({
   startCount: 0,
   stopCount: 0,
+  language: undefined as string | undefined,
+  denyMicrophone: false,
   emitTranscript: undefined as ((text: string) => void) | undefined,
 }));
 
@@ -26,18 +28,24 @@ vi.mock('@medplum/react', async (importOriginal) => {
   const { useState: useStateInMock } = await import('react');
   return {
     ...actual,
-    useWhisper: (options: { onTranscript?: (text: string) => void }) => {
+    useWhisper: (options: { language?: string; onTranscript?: (text: string) => void }) => {
       const [status, setStatus] = useStateInMock('idle');
+      const [error, setError] = useStateInMock<Error>();
+      whisper.language = options.language;
       whisper.emitTranscript = (text: string) => options.onTranscript?.(text);
       return {
         status,
-        error: undefined,
+        error,
         transcripts: [],
         isListening: status === 'listening',
         muted: false,
         setMuted: vi.fn(),
         start: async (): Promise<void> => {
           whisper.startCount++;
+          if (whisper.denyMicrophone) {
+            setError(new Error('Permission denied'));
+            return;
+          }
           setStatus('listening');
         },
         stop: (): void => {
@@ -159,7 +167,7 @@ describe('PromptComposer', () => {
       expect(screen.getByRole('button', { name: 'Start voice mode' })).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Send message' })).not.toBeInTheDocument();
 
-      fireEvent.change(textarea(), { target: { value: 'What is the plan?' } });
+      fireEvent.input(textarea(), { target: { value: 'What is the plan?' } });
 
       fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
       expect(onSend).toHaveBeenCalledTimes(1);
@@ -197,6 +205,20 @@ describe('PromptComposer', () => {
   });
 
   describe('Voice input', () => {
+    test('shows a recovery message and keeps typed chat usable when microphone access is denied', async () => {
+      setup();
+      whisper.denyMicrophone = true;
+      try {
+        await startListening();
+      } finally {
+        whisper.denyMicrophone = false;
+      }
+      expect(screen.getByRole('status')).toHaveTextContent('Bạn vẫn có thể gõ tin nhắn.');
+      fireEvent.input(textarea(), { target: { value: 'Tìm hồ sơ giả lập' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      expect(onSend).toHaveBeenCalledTimes(1);
+    });
+
     test('Disables voice input when the project lacks the ai-realtime feature', () => {
       medplum.getProject = vi.fn().mockReturnValue({ resourceType: 'Project', id: 'project-123', features: [] });
       setup();
@@ -265,19 +287,24 @@ describe('PromptComposer', () => {
       expect(screen.getByRole('button', { name: 'Start voice mode' })).toBeInTheDocument();
     });
 
-    test('Enter accepts the transcript before the parent sends it', async () => {
+    test('Enter finishes Vietnamese dictation and allows edits before sending', async () => {
       setup();
       await startListening();
-      await act(async () => whisper.emitTranscript?.('Patient reports a headache'));
+      expect(whisper.language).toBe('vi');
+      await act(async () => whisper.emitTranscript?.('Tìm hồ sơ của Phạm Kiểm Thử'));
 
       await act(async () => {
         fireEvent.keyDown(textarea(), { key: 'Enter' });
       });
 
-      // Listening stops first, so the parent sends the finished transcript.
       expect(whisper.stopCount).toBe(1);
-      expect(onKeyDown).toHaveBeenCalledTimes(1);
-      expect(textarea()).toHaveValue('Patient reports a headache');
+      expect(onKeyDown).not.toHaveBeenCalled();
+      expect(onSend).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue('Tìm hồ sơ của Phạm Kiểm Thử');
+      fireEvent.input(textarea(), { target: { value: 'Tìm hồ sơ của Phạm Kiểm Thử sinh năm 1985' } });
+      expect(textarea()).toHaveValue('Tìm hồ sơ của Phạm Kiểm Thử sinh năm 1985');
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      expect(onSend).toHaveBeenCalledTimes(1);
     });
 
     test('Shift+Enter while listening keeps listening', async () => {

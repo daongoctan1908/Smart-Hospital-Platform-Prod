@@ -1,0 +1,142 @@
+x-build: &spaces-build
+  context: ../..
+  dockerfile: deploy/spaces/Dockerfile
+  args:
+    MEDPLUM_BASE_URL: https://${SPACES_API_HOST:?Set SPACES_API_HOST}${SPACES_PUBLIC_PORT_SUFFIX:-}/
+    MEDPLUM_GIT_SHORTHASH: ${SPACES_REVISION:?Set SPACES_REVISION to the source revision}
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    command:
+      [
+        'postgres',
+        '-c',
+        'default_transaction_isolation=REPEATABLE READ',
+        '-c',
+        'shared_preload_libraries=pg_stat_statements,auto_explain',
+      ]
+    environment:
+      POSTGRES_USER: medplum
+      POSTGRES_PASSWORD: ${SPACES_POSTGRES_PASSWORD:?Set SPACES_POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'medplum']
+      interval: 5s
+      timeout: 3s
+      retries: 18
+
+  redis:
+    image: valkey/valkey:8.1.11
+    restart: unless-stopped
+    command:
+      ['valkey-server', '--appendonly', 'yes', '--requirepass', '${SPACES_REDIS_PASSWORD:?Set SPACES_REDIS_PASSWORD}']
+    environment:
+      VALKEYCLI_AUTH: ${SPACES_REDIS_PASSWORD:?Set SPACES_REDIS_PASSWORD}
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ['CMD', 'valkey-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 18
+
+  api:
+    image: spaces-staging-server:${SPACES_REVISION:?Set SPACES_REVISION}
+    build:
+      <<: *spaces-build
+      target: server
+    command: ['env']
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      MEDPLUM_PORT: '8103'
+      MEDPLUM_BASE_URL: https://${SPACES_API_HOST:?Set SPACES_API_HOST}${SPACES_PUBLIC_PORT_SUFFIX:-}/
+      MEDPLUM_APP_BASE_URL: https://${SPACES_ADMIN_HOST:?Set SPACES_ADMIN_HOST}${SPACES_PUBLIC_PORT_SUFFIX:-}/
+      MEDPLUM_STORAGE_BASE_URL: https://${SPACES_API_HOST:?Set SPACES_API_HOST}${SPACES_PUBLIC_PORT_SUFFIX:-}/storage/
+      MEDPLUM_ALLOWED_ORIGINS: https://${SPACES_PROVIDER_HOST:?Set SPACES_PROVIDER_HOST}${SPACES_PUBLIC_PORT_SUFFIX:-}
+      MEDPLUM_DATABASE_HOST: postgres
+      MEDPLUM_DATABASE_PORT: '5432'
+      MEDPLUM_DATABASE_DBNAME: medplum
+      MEDPLUM_DATABASE_USERNAME: medplum
+      MEDPLUM_DATABASE_PASSWORD: ${SPACES_POSTGRES_PASSWORD:?Set SPACES_POSTGRES_PASSWORD}
+      MEDPLUM_REDIS_HOST: redis
+      MEDPLUM_REDIS_PORT: '6379'
+      MEDPLUM_REDIS_PASSWORD: ${SPACES_REDIS_PASSWORD:?Set SPACES_REDIS_PASSWORD}
+      MEDPLUM_BINARY_STORAGE: file:/var/lib/medplum/binary/
+      MEDPLUM_DEFAULT_SUPER_ADMIN_EMAIL: ${SPACES_STAGING_EMAIL:?Set SPACES_STAGING_EMAIL}
+      MEDPLUM_DEFAULT_SUPER_ADMIN_PASSWORD: ${SPACES_STAGING_PASSWORD:?Set SPACES_STAGING_PASSWORD}
+      MEDPLUM_REGISTER_ENABLED: 'false'
+      MEDPLUM_VM_CONTEXT_BOTS_ENABLED: 'true'
+      MEDPLUM_VM_CONTEXT_BASE_URL: http://127.0.0.1:8103/
+      MEDPLUM_DEFAULT_BOT_RUNTIME_VERSION: vmcontext
+      MEDPLUM_STORE_BOT_INPUT: 'false'
+      MEDPLUM_SPACES_STAGING_PROJECT_ID: ${SPACES_STAGING_PROJECT_ID:-}
+      MEDPLUM_SPACES_SIMULATION_URL: http://simulation:8090/
+    volumes:
+      - binary:/var/lib/medplum/binary
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          'fetch("http://127.0.0.1:8103/healthcheck").then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))',
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+
+  simulation:
+    image: node:24-bookworm-slim
+    command: ['node', '/app/simulation.mjs']
+    restart: unless-stopped
+    volumes:
+      - ./simulation.mjs:/app/simulation.mjs:ro
+      - simulation:/data
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          'fetch("http://127.0.0.1:8090/healthcheck").then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  proxy:
+    image: spaces-staging-proxy:${SPACES_REVISION:?Set SPACES_REVISION}
+    build:
+      <<: *spaces-build
+      target: proxy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      SPACES_API_HOST: ${SPACES_API_HOST:?Set SPACES_API_HOST}
+      SPACES_ADMIN_HOST: ${SPACES_ADMIN_HOST:?Set SPACES_ADMIN_HOST}
+      SPACES_PROVIDER_HOST: ${SPACES_PROVIDER_HOST:?Set SPACES_PROVIDER_HOST}
+    ports:
+      - '${SPACES_BIND_ADDRESS:-0.0.0.0}:${SPACES_HTTP_PORT:-80}:80'
+      - '${SPACES_BIND_ADDRESS:-0.0.0.0}:${SPACES_HTTPS_PORT:-443}:443'
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  postgres:
+  redis:
+  binary:
+  simulation:
+  caddy-data:
+  caddy-config:

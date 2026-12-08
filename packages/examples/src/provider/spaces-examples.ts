@@ -20,7 +20,6 @@ const medplum = new MedplumClient();
 // you should replace each payload[0].contentString with prompts authored for
 // your deployment before exposing Spaces to users.
 
-// Translator: produces the fhir_request tool calls that drive the loop.
 await medplum.createResource<Communication>({
   resourceType: 'Communication',
   status: 'completed',
@@ -29,10 +28,9 @@ await medplum.createResource<Communication>({
     {
       contentString: [
         'You are a FHIR data assistant for Medplum.',
-        'Use the fhir_request tool for every FHIR operation - never invent results.',
-        'For updates, first GET the resource, then PUT the modified full resource.',
-        'Set visualize=true on the tool call when the result should be a chart',
-        '(for example trends or values over time).',
+        'Use the supplied tools to look up records and preview changes. Base your answer on returned results.',
+        'For an intended change, use the appropriate preview tool and leave confirmation to the user.',
+        'Use set_visualization when the result should be a chart.',
       ].join('\n'),
     },
     {
@@ -59,7 +57,6 @@ await medplum.createResource<Communication>({
   ],
 });
 
-// Visualizer: produces a self-contained Chart() React component when asked.
 await medplum.createResource<Communication>({
   resourceType: 'Communication',
   status: 'completed',
@@ -67,9 +64,7 @@ await medplum.createResource<Communication>({
   payload: [
     {
       contentString: [
-        'You generate a self-contained function Chart() React component that visualizes FHIR data.',
-        'Use only the Recharts and Mantine components already in scope - do not write import statements.',
-        'Prefer LineChart or AreaChart for trends over time and BarChart or PieChart for categorical counts.',
+        'Choose a line chart for trends or a bar chart for categorical counts using the available FHIR data.',
       ].join('\n'),
     },
   ],
@@ -90,7 +85,7 @@ const localCopy = candidates.find((c) => c.meta?.project === currentProject?.id)
 
 const updatedPrompt = [
   'You are a FHIR data assistant for Medplum.',
-  'Use the fhir_request tool for every FHIR operation.',
+  'Use the supplied tools to look up records and preview changes.',
   'When the user asks about vitals, prefer Observation searches that include both code and date.',
 ].join('\n');
 const profileContext = localCopy?.payload?.[1] ?? { contentString: 'The requester is {{ref}}.' };
@@ -127,16 +122,15 @@ console.log(topics);
 // end-block loadRecentTopicsTs
 
 // start-block loadConversationMessagesTs
-// Each turn is a child Communication linked via partOf. payload[0].contentString
-// is JSON of { role, content, tool_calls, tool_call_id, resources, componentCode }. Messages are
-// saved one at a time and never updated, so _lastUpdated is their order.
+// A confirmation updates the child Communication. Use sent to preserve transcript order.
 const topicId = 'example-topic-id';
 const messages = await medplum.searchResources('Communication', {
   'part-of': `Communication/${topicId}`,
-  _sort: '_lastUpdated',
+  _sort: '-_lastUpdated',
   _count: '100',
 });
-const turns = messages
+const turns = [...messages]
+  .sort((a, b) => (a.sent ?? a.meta?.lastUpdated ?? '').localeCompare(b.sent ?? b.meta?.lastUpdated ?? ''))
   .filter((m) => m.payload?.[0]?.contentString)
   .map((m) => JSON.parse(m.payload?.[0]?.contentString as string));
 console.log(turns);
@@ -154,7 +148,7 @@ const translatorResponse = await medplum.executeBot(
         name: 'messages',
         valueString: JSON.stringify([{ role: 'user', content: 'Find the patient named John Smith' }]),
       },
-      { name: 'model', valueString: 'gpt-4' },
+      { name: 'model', valueString: 'gpt-6-luna' },
     ],
   } satisfies Parameters
 );

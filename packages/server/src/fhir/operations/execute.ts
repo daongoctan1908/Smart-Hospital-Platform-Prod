@@ -3,6 +3,7 @@
 import type { BotResponseStream, WithId } from '@medplum/core';
 import {
   badRequest,
+  forbidden,
   isOk,
   isOperationOutcome,
   notFound,
@@ -12,6 +13,7 @@ import {
 } from '@medplum/core';
 import type { Bot, OperationOutcome } from '@medplum/fhirtypes';
 import type { Request, Response } from 'express';
+import { hasSmartResourceScopes } from '../../auth/utils';
 import { executeBot } from '../../bots/execute';
 import type { BotExecutionResult } from '../../bots/types';
 import {
@@ -89,6 +91,20 @@ async function executeOperation(req: Request, res: Response): Promise<OperationO
 
   // Then read the bot as system user to load extended metadata
   const bot = await ctx.systemRepo.readResource<Bot>('Bot', userBot.id);
+  if (
+    bot.identifier?.some(
+      ({ system, value }) =>
+        system === 'https://www.medplum.com/bots' &&
+        (value === 'ai-fhir-request-tools' ||
+          value === 'ai-resource-summary-sse' ||
+          value === 'ai-component-generator-sse')
+    ) &&
+    (hasSmartResourceScopes(ctx.login) ||
+      !ctx.profile.reference?.startsWith('Practitioner/') ||
+      ctx.authState.onBehalfOfMembership)
+  ) {
+    return forbidden;
+  }
 
   // Check if client accepts streaming and bot supports it
   const acceptsStreaming = bot.streamingEnabled && req.header('Accept')?.includes('text/event-stream');

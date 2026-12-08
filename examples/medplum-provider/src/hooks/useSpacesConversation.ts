@@ -19,6 +19,7 @@ export type ConversationStatus = 'idle' | 'loading' | 'sending';
 export interface UseSpacesConversationOptions {
   /** The topic selected by the route, or undefined for a new conversation. */
   topicId: string | undefined;
+  directAi?: boolean;
   /** Called once the first message of a new conversation has created its topic. */
   onNewTopic?: (topic: Communication) => void;
 }
@@ -45,6 +46,7 @@ export interface UseSpacesConversationResult {
   streamingComponentCode: string | undefined;
   /** The component produced by the last completed send. */
   generatedComponent: GeneratedComponent | undefined;
+  directAi?: boolean;
   models: SpaceModelOption[];
   model: string;
   setModel: (model: string) => void;
@@ -68,7 +70,7 @@ export interface UseSpacesConversationResult {
  * @returns The conversation state and actions, ready to spread into a view component
  */
 export function useSpacesConversation(options: UseSpacesConversationOptions): UseSpacesConversationResult {
-  const { topicId: routeTopicId } = options;
+  const { topicId: routeTopicId, directAi } = options;
   const medplum = useMedplum();
   const onNewTopic = useStabilizedCallback(options.onNewTopic);
   const models = useMemo(() => getProjectModels(medplum), [medplum]);
@@ -220,6 +222,7 @@ export function useSpacesConversation(options: UseSpacesConversationOptions): Us
 
       processMessage({
         medplum,
+        directAi,
         messages: history,
         userMessage,
         topicId: activeTopicId,
@@ -255,9 +258,10 @@ export function useSpacesConversation(options: UseSpacesConversationOptions): Us
         .then(
           guard((result) => {
             setMessages(result.messages);
-            if (result.assistantMessage.componentCode) {
+            if (result.assistantMessage.chart || result.assistantMessage.componentCode) {
               setGeneratedComponent({
                 code: result.assistantMessage.componentCode,
+                chart: result.assistantMessage.chart,
                 resources: result.assistantMessage.resources,
               });
             }
@@ -277,7 +281,19 @@ export function useSpacesConversation(options: UseSpacesConversationOptions): Us
 
       return true;
     },
-    [medplum, status, messages, topicId, model, reasoningEffort, onNewTopic, refreshTopics, resetProgress, setStatus]
+    [
+      medplum,
+      directAi,
+      status,
+      messages,
+      topicId,
+      model,
+      reasoningEffort,
+      onNewTopic,
+      refreshTopics,
+      resetProgress,
+      setStatus,
+    ]
   );
 
   return {
@@ -292,6 +308,7 @@ export function useSpacesConversation(options: UseSpacesConversationOptions): Us
     streamingContent,
     streamingComponentCode,
     generatedComponent,
+    directAi,
     models,
     model,
     setModel,

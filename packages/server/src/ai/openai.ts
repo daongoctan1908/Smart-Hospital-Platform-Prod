@@ -303,9 +303,10 @@ function buildResponsesRequestBody(context: AiContext, stream: boolean): Record<
  * @param context - The request and its credentials
  * @param api - The endpoint to call
  * @param stream - Whether to ask for a streamed response
+ * @param signal - Cancellation signal from the request receiving the response
  * @returns The raw fetch response
  */
-async function postRequest(context: AiContext, api: AiApi, stream: boolean): Promise<Response> {
+async function postRequest(context: AiContext, api: AiApi, stream: boolean, signal?: AbortSignal): Promise<Response> {
   const path = api === 'responses' ? '/responses' : '/chat/completions';
   const body = api === 'responses' ? buildResponsesRequestBody(context, stream) : buildChatRequestBody(context, stream);
   try {
@@ -316,8 +317,12 @@ async function postRequest(context: AiContext, api: AiApi, stream: boolean): Pro
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
+      signal,
     });
   } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
     const cause = (err as Error).cause;
     getLogger().warn('AI request could not be sent', {
       name: (err as Error).name,
@@ -567,10 +572,15 @@ async function readSse(response: Response, onData: (parsed: unknown) => void): P
  * reported as a `raw` event; a chunk that fails to parse is logged and reported as neither.
  * @param context - The request and its credentials
  * @param onEvent - Called for each event, in the order the provider produces them
+ * @param signal - Cancellation signal from the request receiving the response
  */
-export async function streamOpenAi(context: AiContext, onEvent: (event: AiStreamEvent) => void): Promise<void> {
+export async function streamOpenAi(
+  context: AiContext,
+  onEvent: (event: AiStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
   const api = selectApi(context);
-  const response = await postRequest(context, api, true);
+  const response = await postRequest(context, api, true, signal);
   await throwIfNotOk(response);
   if (api === 'responses') {
     await streamResponses(response, onEvent);

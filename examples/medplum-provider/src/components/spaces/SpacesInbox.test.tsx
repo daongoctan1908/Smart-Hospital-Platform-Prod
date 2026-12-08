@@ -11,7 +11,7 @@ import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { render } from '../../test-utils/render';
 import { fhirRequestToolCall } from '../../test-utils/spaces';
-import type { Message } from '../../types/spaces';
+import type { Message, SpacesChart } from '../../types/spaces';
 import type { SpacesInboxProps } from './SpacesInbox';
 import { SpacesInbox } from './SpacesInbox';
 
@@ -31,6 +31,13 @@ const recentTopics: Communication[] = [
     topic: { text: 'Topic 2' },
   },
 ];
+
+const chart: SpacesChart = {
+  kind: 'bar',
+  title: 'Records by status',
+  partial: false,
+  series: [{ label: 'Task', points: [{ label: 'completed', value: 1 }] }],
+};
 
 describe('SpacesInbox', () => {
   let medplum: MockClient;
@@ -237,14 +244,12 @@ describe('SpacesInbox', () => {
       expect(screen.queryByText('Results (3)')).not.toBeInTheDocument();
     });
 
-    test('opens a persisted component, drills into one of its resources, returns, and closes', async () => {
+    test('opens a persisted chart, drills into one of its resources, returns, and closes', async () => {
       const user = userEvent.setup();
-      const componentCode = 'function Widget() {\n  return <Text>Widget rendered</Text>;\n}';
-      setup(conversation([{ role: 'assistant', content: 'Here you go', componentCode, resources: ['Patient/p-1'] }]));
+      setup(conversation([{ role: 'assistant', content: 'Here you go', chart, resources: ['Patient/p-1'] }]));
 
-      await user.click(screen.getByText('View Component'));
+      await user.click(screen.getByText('View chart'));
       expect(screen.getByText('Component Preview')).toBeInTheDocument();
-      await user.click(screen.getByRole('tab', { name: 'Resources' }));
       await user.click(await screen.findByTestId('resource-box'));
       expect(screen.getByText('Resource Details')).toBeInTheDocument();
       await goBackFromDetails(user);
@@ -293,6 +298,50 @@ describe('SpacesInbox', () => {
       expect(props.send).toHaveBeenCalledWith('Hello AI\n', []);
     });
 
+    test('keeps Vietnamese text in the composer until the input method commits it', () => {
+      const props = makeProps();
+      setup(props);
+      const input = promptInput();
+
+      fireEvent.input(input, { target: { value: 'Chao' }, inputType: 'insertText', data: 'o' });
+      fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(props.send).not.toHaveBeenCalled();
+      expect(input).toHaveValue('Chao');
+
+      fireEvent.input(input, { target: { value: 'Chào bạn' }, inputType: 'insertCompositionText', isComposing: true });
+      expect(input).toHaveValue('Chào bạn');
+      fireEvent.compositionEnd(input, { data: 'Chào bạn' });
+      fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+      expect(props.send).not.toHaveBeenCalled();
+      expect(input).toHaveValue('Chào bạn');
+
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(props.send).toHaveBeenCalledExactlyOnceWith('Chào bạn', []);
+    });
+
+    test('converts raw Telex keystrokes by default and preserves text after the caret', async () => {
+      const user = userEvent.setup();
+      const props = makeProps();
+      setup(props);
+      const input = promptInput() as HTMLTextAreaElement;
+      await waitFor(() => expect(input).toHaveAttribute('data-telex-ready', 'true'));
+      await user.type(input, 'Tieengs Vieetj!');
+      expect(input).toHaveValue('Tiếng Việt!');
+
+      const caret = 'Tiếng '.length;
+      input.setSelectionRange(caret, caret);
+      await user.keyboard('Vieetj ');
+      expect(input).toHaveValue('Tiếng Việt Việt!');
+      expect(input.selectionStart).toBe('Tiếng Việt '.length);
+
+      await user.keyboard('{Enter}');
+      expect(props.send).toHaveBeenCalledExactlyOnceWith('Tiếng Việt Việt!', []);
+      await user.keyboard('Summarize English addresses');
+      expect(input).toHaveValue('Summarize English addresses');
+    });
+
     test('offers voice mode instead of Send for empty input', () => {
       setup();
 
@@ -314,8 +363,40 @@ describe('SpacesInbox', () => {
     });
   });
 
+  test('keeps the original preview reply available after showing the saved draft status', async () => {
+    vi.spyOn(medplum, 'post').mockResolvedValue({
+      parameter: [
+        { name: 'result', valueString: '{"status":"confirmed","reference":"ServiceRequest/synthetic-order"}' },
+      ],
+    });
+    const previewReply = 'Bản xem trước đang chờ xác nhận.';
+    setup(
+      conversation([
+        { role: 'user', content: 'Tạo đề xuất xét nghiệm công thức máu.' },
+        {
+          role: 'assistant',
+          content: previewReply,
+          actionPreview: {
+            kind: 'service-request',
+            details: { description: 'Xét nghiệm công thức máu' },
+            expiresAt: Date.now() + 60_000,
+            token: 'preview-token',
+          },
+        },
+      ])
+    );
+    const user = userEvent.setup();
+    expect(screen.getByText(previewReply)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+
+    expect(await screen.findByText('Draft saved')).toBeVisible();
+    expect(screen.getByText(previewReply)).not.toBeVisible();
+    await user.click(screen.getByText('Phản hồi ban đầu'));
+    expect(screen.getByText(previewReply)).toBeVisible();
+  });
+
   describe('Component generation', () => {
-    test('streams the generated component into the preview panel and keeps it as a card', async () => {
+    test('shows the chart in the preview panel and keeps it as a card', async () => {
       const user = userEvent.setup();
       const base = conversation([{ role: 'user', content: 'Chart patients' }], { status: 'sending' });
       const { rerender } = setup(base);
@@ -330,27 +411,23 @@ describe('SpacesInbox', () => {
       await user.click(generating);
       expect(screen.getByText('Component Preview')).toBeInTheDocument();
 
-      const code = 'function Chart() {\n  return <Text>Generated chart</Text>;\n}';
-      rerender(inbox({ ...base, streamingComponentCode: `\`\`\`jsx\n${code}\n` }));
-      expect(screen.getByText(/function Chart/)).toBeInTheDocument();
-
       rerender(
         inbox(
           conversation(
             [
               { role: 'user', content: 'Chart patients' },
-              { role: 'assistant', content: 'Here is your chart', componentCode: code, resources: ['Patient/p-1'] },
+              { role: 'assistant', content: 'Here is your chart', chart, resources: ['Patient/p-1'] },
             ],
-            { generatedComponent: { code, resources: ['Patient/p-1'] } }
+            { generatedComponent: { chart, resources: ['Patient/p-1'] } }
           )
         )
       );
 
-      expect(screen.getByText('View Component')).toBeInTheDocument();
+      expect(screen.getByText('View chart')).toBeInTheDocument();
       expect(screen.getByText('Here is your chart')).toBeInTheDocument();
       expect(screen.queryByText('Generating component...')).not.toBeInTheDocument();
       expect(screen.getByText('Component Preview')).toBeInTheDocument();
-      expect(await screen.findByText('Generated chart')).toBeInTheDocument();
+      expect(await screen.findByText('Records by status')).toBeInTheDocument();
     });
   });
 });

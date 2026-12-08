@@ -497,7 +497,7 @@ describe('Me', () => {
     expect(res.body.profile.name).toStrictEqual([{ given: ['Bob'], family: 'Jones' }]);
   });
 
-  test('Project features are returned in /auth/me', async () => {
+  test('Returns project features and Spaces settings without project secrets or other settings', async () => {
     const email = `alice${randomUUID()}@example.com`;
     const password = randomUUID();
 
@@ -513,11 +513,16 @@ describe('Me', () => {
       })
     );
 
-    // Set a feature on the project
     const systemRepo = await getProjectSystemRepo(project);
+    const spacesSettings = [
+      { name: 'aiModels', valueString: '[{"value":"test-model","label":"Test Model"}]' },
+      { name: 'spacesDirectAi', valueBoolean: true },
+    ];
     await systemRepo.updateResource({
       ...project,
-      features: ['bots'],
+      features: ['bots', 'ai'],
+      setting: [...spacesSettings, { name: 'mfaRequired', valueBoolean: false }],
+      secret: [{ name: 'OPENAI_API_KEY', valueString: 'test-secret' }],
     });
 
     const res = await request(app).get('/auth/me').set('Authorization', `Bearer ${accessToken}`);
@@ -526,7 +531,9 @@ describe('Me', () => {
       resourceType: 'Project',
       id: project.id,
     });
-    expect(res.body.project.features).toEqual(['bots']);
+    expect(res.body.project.features).toEqual(['bots', 'ai']);
+    expect(res.body.project.setting).toEqual(spacesSettings);
+    expect(res.body.project).not.toHaveProperty('secret');
   });
 
   test('Security mfaRequired reflects project setting', async () => {

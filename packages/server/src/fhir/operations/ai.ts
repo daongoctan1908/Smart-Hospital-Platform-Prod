@@ -247,29 +247,42 @@ export async function aiOperation(
  * @param res - Express response to write SSE data to
  */
 async function streamToClient(context: AiContext, res: ExpressResponse): Promise<void> {
+  const abort = new AbortController();
+  const disconnect = (): void => abort.abort();
+  res.once('close', disconnect);
   try {
-    await streamOpenAi(context, (event) => {
-      let frame: Record<string, unknown>;
-      switch (event.type) {
-        case 'content':
-          frame = { content: event.text };
-          break;
-        case 'tool_calls':
-          frame = { tool_calls: event.toolCalls };
-          break;
-        case 'raw':
-          frame = { raw: event.chunk };
-          break;
-      }
-      res.write(`data: ${JSON.stringify(frame)}\n\n`);
-      res.flush();
-    });
+    await streamOpenAi(
+      context,
+      (event) => {
+        let frame: Record<string, unknown>;
+        switch (event.type) {
+          case 'content':
+            frame = { content: event.text };
+            break;
+          case 'tool_calls':
+            frame = { tool_calls: event.toolCalls };
+            break;
+          case 'raw':
+            frame = { raw: event.chunk };
+            break;
+        }
+        res.write(`data: ${JSON.stringify(frame)}\n\n`);
+        res.flush();
+      },
+      abort.signal
+    );
   } catch (error) {
-    getLogger().error('AI streaming failed', { error });
-    res.write(`data: ${JSON.stringify({ error: normalizeErrorString(error) })}\n\n`);
+    if (!abort.signal.aborted) {
+      getLogger().error('AI streaming failed', { error });
+      res.write(`data: ${JSON.stringify({ error: normalizeErrorString(error) })}\n\n`);
+    }
+  } finally {
+    res.removeListener('close', disconnect);
   }
-  res.write('data: [DONE]\n\n');
-  res.flush();
+  if (!abort.signal.aborted) {
+    res.write('data: [DONE]\n\n');
+    res.flush();
+  }
 }
 
 /**

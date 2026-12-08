@@ -1,0 +1,13 @@
+.git
+**/node_modules
+**/.turbo
+**/coverage
+**/dist
+!packages/definitions/dist/fhir
+!packages/fhirtypes/dist
+**/.env*
+!**/.env.defaults
+packages/server/medplum.config.json
+**/binary
+**/*.log
+**/*.tsbuildinfo

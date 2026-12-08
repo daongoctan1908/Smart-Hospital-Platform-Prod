@@ -14,8 +14,9 @@ import {
   IconUsers,
   IconX,
 } from '@tabler/icons-react';
-import type { JSX } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { attach } from '@viettelex/core';
+import type { FormEvent, JSX } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { showErrorNotification } from '../../utils/notifications';
 import type { ReasoningEffort, SpaceModelOption } from '../../utils/spaceModels';
 import { REASONING_EFFORTS } from '../../utils/spaceModels';
@@ -65,6 +66,7 @@ interface PromptComposerProps {
   onKeyDown: (e: React.KeyboardEvent) => void;
   onSend: (overrideInput?: string) => void;
   loading: boolean;
+  directAi?: boolean;
   models: SpaceModelOption[];
   selectedModel: string;
   onModelChange: (value: string) => void;
@@ -80,6 +82,7 @@ export function PromptComposer({
   onKeyDown,
   onSend,
   loading,
+  directAi,
   models,
   selectedModel,
   onModelChange,
@@ -91,10 +94,46 @@ export function PromptComposer({
   const medplum = useMedplum();
   const isVoiceEnabled = medplum.getProject()?.features?.includes('ai-realtime') ?? false;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [initialInput] = useState(input);
+  const composing = useRef(false);
+  const telexRef = useRef<Awaited<ReturnType<typeof attach>>>(null);
   const [modelPickerOpen, modelPickerHandlers] = useDisclosure(false);
   const [effortPickerOpen, effortPickerHandlers] = useDisclosure(false);
   const [patientPickerOpen, patientPickerHandlers] = useDisclosure(false);
   const [scrollable, setScrollable] = useState(false);
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      return undefined;
+    }
+    let disposed = false;
+    attach(textarea, { inputMethod: 'telex', enabled: true, toggleKey: null })
+      .then((detach) => {
+        if (disposed) {
+          detach();
+        } else {
+          telexRef.current = detach;
+          textarea.dataset.telexReady = 'true';
+        }
+      })
+      .catch(() => console.warn('Spaces could not initialize Telex input'));
+    return () => {
+      disposed = true;
+      telexRef.current?.();
+      telexRef.current = null;
+      delete textarea.dataset.telexReady;
+    };
+  }, []);
+
+  // Replacing the textarea value during IME composition can discard the edit.
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (textarea && !composing.current && textarea.value !== input) {
+      textarea.value = input;
+      telexRef.current?.engine.reset();
+    }
+  }, [input]);
 
   // Also wired to each Popover's onDismiss, which covers click-outside and Escape
   const closeAndRefocus = (handlers: { close: () => void }): void => {
@@ -121,7 +160,13 @@ export function PromptComposer({
     inputRef.current = input;
   }, [input]);
 
-  const { start, stop, status } = useWhisper({
+  const {
+    start,
+    stop,
+    status,
+    error: voiceError,
+  } = useWhisper({
+    language: 'vi',
     model: 'gpt-4o-transcribe',
     onTranscript: (text) => {
       const trimmed = text.trim();
@@ -164,11 +209,24 @@ export function PromptComposer({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent): void => {
-    // Enter while listening accepts the transcript (stops listening) before the parent sends it
+    // Some IMEs signal the commit with key code 229 after compositionend.
+    if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+      return;
+    }
     if (mode === 'voice' && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
       acceptVoice();
+      return;
     }
     onKeyDown(e);
+  };
+
+  const handleInput = (e: FormEvent<HTMLTextAreaElement>): void => {
+    const event = e.nativeEvent as InputEvent;
+    if (composing.current || event.isComposing) {
+      return;
+    }
+    onInputChange(e.currentTarget.value);
   };
 
   const voiceDisabledTooltip = 'Voice input is not enabled. Add the "ai-realtime" feature to enable it.';
@@ -225,8 +283,15 @@ export function PromptComposer({
       <Textarea
         ref={textareaRef}
         placeholder={inputPlaceholder}
-        value={input}
-        onChange={(e) => onInputChange(e.currentTarget.value)}
+        defaultValue={initialInput}
+        onInput={handleInput}
+        onCompositionStart={() => {
+          composing.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false;
+          onInputChange(e.currentTarget.value);
+        }}
         onKeyDown={handleKeyDown}
         autoFocus
         autosize
@@ -234,6 +299,11 @@ export function PromptComposer({
         maxRows={5}
         classNames={{ root: classes.chatTextareaRoot, input: classes.chatTextarea }}
       />
+      {!!voiceError && (
+        <Text role="status" size="sm" c="red.8" px="sm">
+          Không thể tiếp tục nhập giọng nói. Bạn vẫn có thể gõ tin nhắn.
+        </Text>
+      )}
       <div className={classes.chatActionBar}>
         <Group gap={8}>
           {mode === 'voice' ? (
@@ -391,63 +461,64 @@ export function PromptComposer({
                 </Popover.Dropdown>
               </Popover>
 
-              {/* Reasoning effort selector */}
-              <Popover
-                opened={effortPickerOpen}
-                onDismiss={() => closeAndRefocus(effortPickerHandlers)}
-                position="top-end"
-                shadow="md"
-                radius="md"
-              >
-                <Popover.Target>
-                  <Tooltip label="Reasoning effort" position="top" openDelay={100} disabled={effortPickerOpen}>
-                    <button
-                      type="button"
-                      className={classes.modelPickerButton}
-                      data-open={effortPickerOpen || undefined}
-                      aria-haspopup="menu"
-                      aria-expanded={effortPickerOpen}
-                      onMouseDown={(e: React.MouseEvent) => e.preventDefault()}
-                      onClick={() => {
-                        if (effortPickerOpen) {
-                          closeAndRefocus(effortPickerHandlers);
-                        } else {
-                          effortPickerHandlers.open();
-                        }
-                      }}
-                    >
-                      <IconBrain size={18} stroke={1.5} />
-                      <Text fz="sm" fw={450} lh={1}>
-                        {selectedEffortLabel}
-                      </Text>
-                    </button>
-                  </Tooltip>
-                </Popover.Target>
-                <Popover.Dropdown p={4} miw={160}>
-                  <Menu>
-                    <Menu.Label style={{ padding: 'calc(var(--mantine-spacing-xs) / 2) var(--mantine-spacing-xs)' }}>
-                      Reasoning effort
-                    </Menu.Label>
-                    {REASONING_EFFORTS.map((effort) => (
-                      <Menu.Item
-                        key={effort.value}
-                        className={classes.modelMenuItem}
-                        rightSection={
-                          effort.value === selectedReasoningEffort ? (
-                            <IconCheck size={16} color="var(--mantine-color-blue-6)" />
-                          ) : null
-                        }
+              {!directAi && (
+                <Popover
+                  opened={effortPickerOpen}
+                  onDismiss={() => closeAndRefocus(effortPickerHandlers)}
+                  position="top-end"
+                  shadow="md"
+                  radius="md"
+                >
+                  <Popover.Target>
+                    <Tooltip label="Reasoning effort" position="top" openDelay={100} disabled={effortPickerOpen}>
+                      <button
+                        type="button"
+                        className={classes.modelPickerButton}
+                        data-open={effortPickerOpen || undefined}
+                        aria-haspopup="menu"
+                        aria-expanded={effortPickerOpen}
+                        onMouseDown={(e: React.MouseEvent) => e.preventDefault()}
                         onClick={() => {
-                          onReasoningEffortChange(effort.value);
-                          closeAndRefocus(effortPickerHandlers);
+                          if (effortPickerOpen) {
+                            closeAndRefocus(effortPickerHandlers);
+                          } else {
+                            effortPickerHandlers.open();
+                          }
                         }}
                       >
-                        <Text size="sm">{effort.label}</Text>
-                      </Menu.Item>
-                    ))}
-                  </Menu>
-                </Popover.Dropdown>
-              </Popover>
+                        <IconBrain size={18} stroke={1.5} />
+                        <Text fz="sm" fw={450} lh={1}>
+                          {selectedEffortLabel}
+                        </Text>
+                      </button>
+                    </Tooltip>
+                  </Popover.Target>
+                  <Popover.Dropdown p={4} miw={160}>
+                    <Menu>
+                      <Menu.Label style={{ padding: 'calc(var(--mantine-spacing-xs) / 2) var(--mantine-spacing-xs)' }}>
+                        Reasoning effort
+                      </Menu.Label>
+                      {REASONING_EFFORTS.map((effort) => (
+                        <Menu.Item
+                          key={effort.value}
+                          className={classes.modelMenuItem}
+                          rightSection={
+                            effort.value === selectedReasoningEffort ? (
+                              <IconCheck size={16} color="var(--mantine-color-blue-6)" />
+                            ) : null
+                          }
+                          onClick={() => {
+                            onReasoningEffortChange(effort.value);
+                            closeAndRefocus(effortPickerHandlers);
+                          }}
+                        >
+                          <Text size="sm">{effort.label}</Text>
+                        </Menu.Item>
+                      ))}
+                    </Menu>
+                  </Popover.Dropdown>
+                </Popover>
+              )}
 
               {/* Send / voice mode slot: voice mode when the input is empty, send once there is text.
                   The send button is disabled while loading, but the textarea stays editable.

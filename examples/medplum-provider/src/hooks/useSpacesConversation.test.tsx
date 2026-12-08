@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { Communication } from '@medplum/fhirtypes';
+import type { Bundle, Communication, Parameters, Task } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
 import { act, renderHook, waitFor } from '@testing-library/react';
@@ -11,12 +11,11 @@ import {
   controlledStream,
   createMockStreamingResponse,
   deferred,
-  fhirRequestToolCall,
   mockTopic,
   toCommunication,
   toolCallsResponse,
 } from '../test-utils/spaces';
-import type { Message } from '../types/spaces';
+import type { Message, SpacesChart } from '../types/spaces';
 import { showErrorNotification } from '../utils/notifications';
 import type { UseSpacesConversationOptions } from './useSpacesConversation';
 import { useSpacesConversation } from './useSpacesConversation';
@@ -54,8 +53,6 @@ describe('useSpacesConversation', () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
     mockSearch();
-    medplum.get = vi.fn().mockResolvedValue({ resourceType: 'Patient', id: 'patient-1' });
-    medplum.readResource = vi.fn().mockResolvedValue({ resourceType: 'Patient', id: 'patient-1' }) as any;
     medplum.patchResource = vi.fn().mockResolvedValue(mockTopic) as any;
     medplum.createResource = vi.fn().mockImplementation((resource: any) => {
       if (resource.identifier?.[0]?.value === 'ai-message-topic') {
@@ -104,7 +101,9 @@ describe('useSpacesConversation', () => {
       expect(result.current.hasStarted).toBe(true);
 
       await waitFor(() => expect(result.current.status).toBe('idle'));
-      expect(result.current.messages).toEqual([{ role: 'user', content: 'Earlier question' }]);
+      expect(result.current.messages).toEqual([
+        { role: 'user', content: 'Earlier question', communicationId: 'msg-0' },
+      ]);
       expect(result.current.topicId).toBe('topic-123');
     });
 
@@ -138,10 +137,10 @@ describe('useSpacesConversation', () => {
       rerender({ topicId: 'topic-b', onNewTopic });
 
       await waitFor(() => expect(result.current.status).toBe('idle'));
-      expect(result.current.messages).toEqual([{ role: 'user', content: 'From B' }]);
+      expect(result.current.messages).toEqual([{ role: 'user', content: 'From B', communicationId: 'msg-0' }]);
 
       await act(async () => first.resolve([{ role: 'user', content: 'From A' }]));
-      expect(result.current.messages).toEqual([{ role: 'user', content: 'From B' }]);
+      expect(result.current.messages).toEqual([{ role: 'user', content: 'From B', communicationId: 'msg-0' }]);
       expect(result.current.topicId).toBe('topic-b');
     });
 
@@ -191,11 +190,11 @@ describe('useSpacesConversation', () => {
       await waitFor(() => expect(result.current.status).toBe('idle'));
 
       act(() => {
-        result.current.send('First follow-up', []);
+        result.current.send('First follow-up', [{ reference: 'Patient/patient-1' }]);
       });
       await waitFor(() => expect(result.current.status).toBe('idle'));
       act(() => {
-        result.current.send('Second follow-up', []);
+        result.current.send('Second follow-up', [{ reference: 'Patient/patient-2' }]);
       });
       await waitFor(() => expect(result.current.status).toBe('idle'));
 
@@ -205,6 +204,14 @@ describe('useSpacesConversation', () => {
         { op: 'add', path: '/sent', value: expect.any(String) },
       ]);
       expect(onNewTopic).not.toHaveBeenCalled();
+      const prompts = vi.mocked(medplum.executeBot).mock.calls.map(([, input]) => {
+        const messages = (input as Parameters).parameter?.find((p) => p.name === 'messages')?.valueString;
+        return (JSON.parse(messages ?? '[]') as Message[]).filter((m) => m.role === 'system').map((m) => m.content);
+      });
+      expect(prompts).toEqual([
+        [expect.stringContaining('Timezone:'), expect.stringContaining('Patient/patient-1')],
+        [expect.stringContaining('Timezone:'), expect.stringContaining('Patient/patient-2')],
+      ]);
     });
 
     test('refuses empty input, a send while loading, and a send while sending', async () => {
@@ -248,9 +255,11 @@ describe('useSpacesConversation', () => {
     test('reports tool progress, streams the summary and clears progress when done', async () => {
       medplum.executeBot = vi
         .fn()
-        .mockResolvedValueOnce(toolCallsResponse([fhirRequestToolCall('tc-1', 'GET', 'Patient/patient-1')]))
+        .mockResolvedValueOnce(
+          toolCallsResponse([{ id: 'tc-1', function: { name: 'search_records', arguments: { type: 'Patient' } } }])
+        )
         .mockResolvedValueOnce(contentResponse('Final answer'));
-      const get = deferred<any>();
+      const get = deferred<Bundle>();
       medplum.get = vi.fn().mockReturnValue(get.promise);
       const stream = controlledStream();
       vi.mocked(fetch).mockResolvedValue(stream.response);
@@ -260,17 +269,23 @@ describe('useSpacesConversation', () => {
         result.current.send('Look things up', []);
       });
 
-      await waitFor(() => expect(result.current.currentFhirRequest).toBe('Step 1: GET Patient/patient-1'));
+      await waitFor(() => expect(result.current.currentFhirRequest).toBe('Step 1: search records'));
       // The tool call is on screen while its request is still running
       expect(result.current.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
       expect(result.current.status).toBe('sending');
-      await act(async () => get.resolve({ resourceType: 'Patient', id: 'patient-1' }));
+      await act(async () =>
+        get.resolve({
+          resourceType: 'Bundle',
+          type: 'searchset',
+          entry: [{ resource: { resourceType: 'Patient', id: 'patient-1' } }],
+        })
+      );
       await waitFor(() => expect(result.current.currentFhirRequest).toBeUndefined());
       expect(result.current.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool']);
 
-      await act(async () => stream.push('Hello'));
+      await act(async () => stream.push({ content: 'Hello' }));
       await waitFor(() => expect(result.current.streamingContent).toBe('Hello'));
-      await act(async () => stream.push(' world'));
+      await act(async () => stream.push({ content: ' world' }));
       await waitFor(() => expect(result.current.streamingContent).toBe('Hello world'));
       expect(result.current.status).toBe('sending');
 
@@ -283,11 +298,32 @@ describe('useSpacesConversation', () => {
       expect(result.current.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant']);
     });
 
-    test('streams the generated component and keeps it once the send completes', async () => {
+    test('keeps the streamed chart once the send completes', async () => {
+      const task = { resourceType: 'Task', id: 'task-1', status: 'requested', intent: 'order' } satisfies Task;
+      const chart: SpacesChart = {
+        kind: 'bar',
+        title: 'Tasks by status',
+        series: [{ label: 'Task', points: [{ label: 'requested', value: 1 }] }],
+        partial: false,
+      };
       medplum.executeBot = vi
         .fn()
-        .mockResolvedValueOnce(toolCallsResponse([fhirRequestToolCall('tc-1', 'GET', 'Patient/patient-1')], true))
+        .mockResolvedValueOnce(
+          toolCallsResponse(
+            [
+              { id: 'tc-1', function: { name: 'search_records', arguments: { type: 'Task' } } },
+              { id: 'tc-2', function: { name: 'set_visualization', arguments: { kind: 'bar' } } },
+            ],
+            true
+          )
+        )
         .mockResolvedValueOnce(contentResponse('Final answer'));
+      vi.spyOn(medplum, 'get').mockResolvedValue({
+        resourceType: 'Bundle',
+        type: 'searchset',
+        entry: [{ resource: task }],
+      });
+      vi.spyOn(medplum, 'readResource').mockResolvedValue(task);
       const component = controlledStream();
       vi.mocked(fetch)
         .mockResolvedValueOnce(createMockStreamingResponse('Summary'))
@@ -301,20 +337,17 @@ describe('useSpacesConversation', () => {
       await waitFor(() => expect(result.current.streamingComponentCode).toBe(''));
       expect(result.current.generatedComponent).toBeUndefined();
 
-      await act(async () => component.push('```jsx\nconst Chart = () => null;\n'));
-      await waitFor(() => expect(result.current.streamingComponentCode).toBe('```jsx\nconst Chart = () => null;\n'));
-
       await act(async () => {
-        component.push('```');
+        component.push({ chart });
         component.close();
       });
       await waitFor(() => expect(result.current.status).toBe('idle'));
       expect(result.current.streamingComponentCode).toBeUndefined();
       expect(result.current.generatedComponent).toEqual({
-        code: 'const Chart = () => null;',
-        resources: ['Patient/patient-1'],
+        chart,
+        resources: ['Task/task-1'],
       });
-      expect(result.current.messages.at(-1)?.componentCode).toBe('const Chart = () => null;');
+      expect(result.current.messages.at(-1)?.chart).toEqual(chart);
     });
 
     test('appends an error reply when the bot fails', async () => {
@@ -397,10 +430,14 @@ describe('useSpacesConversation', () => {
       rerender({ topicId: 'topic-456', onNewTopic });
 
       await waitFor(() => expect(result.current.status).toBe('idle'));
-      expect(result.current.messages).toEqual([{ role: 'user', content: 'Other conversation' }]);
+      expect(result.current.messages).toEqual([
+        { role: 'user', content: 'Other conversation', communicationId: 'msg-0' },
+      ]);
 
       await act(async () => bot.resolve(contentResponse('Late reply')));
-      expect(result.current.messages).toEqual([{ role: 'user', content: 'Other conversation' }]);
+      expect(result.current.messages).toEqual([
+        { role: 'user', content: 'Other conversation', communicationId: 'msg-0' },
+      ]);
       expect(result.current.status).toBe('idle');
       expect(result.current.topicId).toBe('topic-456');
     });

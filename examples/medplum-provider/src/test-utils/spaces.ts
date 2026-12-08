@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { Communication, Parameters } from '@medplum/fhirtypes';
-import type { Message } from '../types/spaces';
+import type { Message, SpacesChart } from '../types/spaces';
 
 export const mockTopic: Communication = {
   resourceType: 'Communication',
@@ -36,7 +36,7 @@ export function createMockStreamingResponse(content: string): Response {
 
 export interface ControlledStream {
   response: Response;
-  push: (content: string) => void;
+  push: (frame: { content: string } | { chart: SpacesChart }) => void;
   close: () => void;
 }
 
@@ -44,10 +44,14 @@ export interface ControlledStream {
 export function controlledStream(): ControlledStream {
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   const stream = new ReadableStream<Uint8Array>({ start: (c) => (controller = c) });
+  const encoder = new TextEncoder();
   return {
     response: new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
-    push: (content) => controller?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ content })}\n\n`)),
-    close: () => controller?.close(),
+    push: (frame) => controller?.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`)),
+    close: () => {
+      controller?.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller?.close();
+    },
   };
 }
 

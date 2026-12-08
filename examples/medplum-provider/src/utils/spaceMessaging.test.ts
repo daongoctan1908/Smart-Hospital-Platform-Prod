@@ -4,6 +4,7 @@ import type { MedplumClient } from '@medplum/core';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Message } from '../types/spaces';
 import { processMessage, sendToBotStreaming } from './spaceMessaging';
+import { saveMessage } from './spacePersistence';
 
 vi.mock('./spacePersistence', () => ({
   createConversationTopic: vi.fn().mockResolvedValue({ id: 'topic-1', resourceType: 'Communication' }),
@@ -55,6 +56,82 @@ function createMockErrorResponse(status: number, message: string): Response {
     headers: { 'Content-Type': 'text/plain' },
   });
 }
+
+describe('direct AI', () => {
+  test('streams and saves a summary with references to the selected patient’s records', async () => {
+    const wrappedFetch = vi.fn().mockResolvedValue(createMockStreamingResponse(['A recent ', 'follow-up.']));
+    const searchResources = vi
+      .fn()
+      .mockImplementation(async (type: string) =>
+        type === 'Encounter' ? [{ resourceType: 'Encounter', id: 'enc-1', status: 'finished' }] : []
+      );
+    const medplum = {
+      wrappedFetch,
+      searchResources,
+      getProfile: () => ({ resourceType: 'Practitioner', id: 'practitioner-1' }),
+      fhirUrl: vi.fn().mockReturnValue(new URL('https://example.test/fhir/R4/$ai')),
+    } as unknown as MedplumClient;
+    const onStreamChunk = vi.fn();
+
+    const result = await processMessage({
+      medplum,
+      directAi: true,
+      topicId: undefined,
+      messages: [{ role: 'tool', content: 'Earlier raw tool output' }],
+      userMessage: { role: 'user', content: '', selectedPatients: [{ reference: 'Patient/p-1' }] },
+      model: 'test-model',
+      reasoningEffort: 'high',
+      events: { onStreamChunk },
+    });
+
+    expect(searchResources).toHaveBeenCalledTimes(5);
+    for (const type of ['Encounter', 'Condition', 'Observation', 'MedicationRequest', 'AllergyIntolerance']) {
+      expect(searchResources).toHaveBeenCalledWith(
+        type,
+        expect.objectContaining({ patient: 'Patient/p-1', _count: '5' }),
+        { cache: 'no-cache' }
+      );
+    }
+    const [url, request] = wrappedFetch.mock.calls[0];
+    expect(url).toBe('https://example.test/fhir/R4/$ai');
+    expect(request.headers.Accept).toBe('text/event-stream');
+    const messages = JSON.parse(JSON.parse(request.body).parameter[0].valueString);
+    expect(messages.map((message: Message) => message.role)).toEqual(['system', 'user']);
+    expect(messages[1].content).toContain('"id":"enc-1"');
+    expect(onStreamChunk.mock.calls.flat()).toEqual(['A recent ', 'follow-up.']);
+    expect(result.assistantMessage).toEqual({
+      role: 'assistant',
+      content: 'A recent follow-up.',
+      resources: ['Encounter/enc-1'],
+    });
+    expect(saveMessage).toHaveBeenLastCalledWith(medplum, 'topic-1', result.assistantMessage, {
+      reference: 'Practitioner/practitioner-1',
+    });
+  });
+
+  test('answers a question without loading patient records when none are selected', async () => {
+    const searchResources = vi.fn();
+    const medplum = {
+      wrappedFetch: vi.fn().mockResolvedValue(createMockBufferedResponse('Hello')),
+      searchResources,
+      getProfile: () => ({ resourceType: 'Practitioner', id: 'practitioner-1' }),
+      fhirUrl: vi.fn().mockReturnValue(new URL('https://example.test/fhir/R4/$ai')),
+    } as unknown as MedplumClient;
+
+    const result = await processMessage({
+      medplum,
+      directAi: true,
+      topicId: undefined,
+      messages: [],
+      userMessage: { role: 'user', content: 'Hello' },
+      model: 'test-model',
+      reasoningEffort: 'high',
+    });
+
+    expect(searchResources).not.toHaveBeenCalled();
+    expect(result.assistantMessage.content).toBe('Hello');
+  });
+});
 
 describe('sendToBotStreaming', () => {
   let mockMedplum: Partial<MedplumClient>;
@@ -300,6 +377,7 @@ describe('processMessage', () => {
 
   function makeMockMedplum(executeBotImpl: () => unknown): MedplumClient {
     return {
+      getProfile: vi.fn(),
       getAccessToken: vi.fn().mockReturnValue('mock-token'),
       fhirUrl: vi.fn().mockReturnValue(new URL('https://api.medplum.com/fhir/R4')),
       searchOne: vi.fn().mockResolvedValue({ resourceType: 'Bot', id: 'bot-1' }),
@@ -324,7 +402,7 @@ describe('processMessage', () => {
 
   const stubToolCall = {
     id: 'call-1',
-    function: { name: 'fhir_request', arguments: JSON.stringify({ method: 'GET', path: 'Patient' }) },
+    function: { name: 'search_records', arguments: JSON.stringify({ type: 'Patient' }) },
   };
 
   // Translator returns a tool call on the first call and a final answer on the second.

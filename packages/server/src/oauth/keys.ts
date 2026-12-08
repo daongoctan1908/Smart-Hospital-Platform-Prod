@@ -284,7 +284,7 @@ export function generateRefreshToken(
  * @param tokenIssuer - Issuer for the generated token.
  * @returns Promise to generate and sign the JWT.
  */
-async function generateJwt(exp: string, claims: JWTPayload, tokenIssuer = issuer): Promise<string> {
+export async function generateJwt(exp: string, claims: JWTPayload, tokenIssuer = issuer): Promise<string> {
   if (!jsonWebKey || !defaultSigningKey || !tokenIssuer) {
     throw new Error('Signing key not initialized');
   }

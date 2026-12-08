@@ -770,6 +770,53 @@ describe('AI Operation', () => {
     expect((global.fetch as Mock).mock.calls[0][0]).toBe('https://api.openai.com/v1/chat/completions');
   });
 
+  test('Uses only the active project secret even when legacy OpenAI environment variables are set', async () => {
+    const configured = await createTestProject({
+      withAccessToken: true,
+      project: {
+        features: ['ai'],
+        secret: [
+          { name: 'OPENAI_API_KEY', valueString: 'test-project-key' },
+          { name: 'LLM_BASE_URL', valueString: 'https://litellm.example.com/v1' },
+        ],
+      },
+    });
+    const unconfigured = await createTestProject({ withAccessToken: true, project: { features: ['ai'] } });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ choices: [{ message: { content: 'ok' } }] }),
+    });
+    global.fetch = fetchMock;
+    vi.stubEnv('MEDPLUM_OPENAI_PROJECT_ID', configured.project.id);
+    vi.stubEnv('MEDPLUM_OPENAI_API_KEY', 'test-server-key');
+
+    const callAi = (token: string): Promise<Response> =>
+      request(app)
+        .post('/fhir/R4/$ai')
+        .set('Authorization', 'Bearer ' + token)
+        .set('Content-Type', ContentType.FHIR_JSON)
+        .send({
+          resourceType: 'Parameters',
+          parameter: [
+            { name: 'messages', valueString: '[{"role":"user","content":"hello"}]' },
+            { name: 'model', valueString: 'gpt-6-luna' },
+          ],
+        });
+
+    try {
+      expect(await callAi(configured.accessToken)).toHaveStatus(200);
+      vi.stubEnv('MEDPLUM_OPENAI_PROJECT_ID', unconfigured.project.id);
+      expect(await callAi(unconfigured.accessToken)).toHaveStatus(400);
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+        'https://litellm.example.com/v1/chat/completions',
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer test-project-key' }) })
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('Uses custom base URL secret (LiteLLM proxy)', async () => {
     const litellmAccessToken = await initTestAuth({
       project: {

@@ -84,6 +84,9 @@ export interface MedplumServerConfig {
   keepAliveTimeout?: number;
   vmContextBotsEnabled?: boolean;
   vmContextBaseUrl?: string;
+  /** Synthetic project allowed to execute confirmed Spaces actions on an HTTPS staging server. */
+  spacesStagingProjectId?: string;
+  spacesSimulationUrl?: string;
   shutdownTimeoutMilliseconds?: number;
   heartbeatMilliseconds?: number;
   heartbeatEnabled?: boolean;

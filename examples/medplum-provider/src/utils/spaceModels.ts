@@ -10,7 +10,7 @@ export interface SpaceModelOption {
 /**
  * Name of the Project.setting entry that holds the list of selectable AI models.
  * The value should be a JSON-encoded array of {@link SpaceModelOption} objects, e.g.
- * `[{"value":"gpt-5.5","label":"GPT-5.5"},{"value":"my-litellm-model","label":"Custom"}]`.
+ * `[{"value":"gpt-6-luna","label":"GPT-6 Luna"},{"value":"my-litellm-model","label":"Custom"}]`.
  * Manage it from the project admin "Settings" page.
  */
 export const AI_MODELS_SETTING = 'aiModels';
@@ -38,12 +38,8 @@ export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'high';
 
 /** Built-in fallback used when the project has not configured `aiModels`. */
 export const DEFAULT_MODELS: SpaceModelOption[] = [
+  { value: 'gpt-6-luna', label: 'GPT-6 Luna' },
   { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
-  { value: 'gpt-5.5', label: 'GPT-5.5' },
-  { value: 'gpt-5.5-pro', label: 'GPT-5.5 Pro' },
-  { value: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
-  { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
-  { value: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
 ];
 
 /**

@@ -3,7 +3,8 @@
 import type { MedplumClient, ProfileResource } from '@medplum/core';
 import { createReference, getReferenceString } from '@medplum/core';
 import type { Communication } from '@medplum/fhirtypes';
-import type { Message } from '../types/spaces';
+import type { Message, SpacesActionPreview } from '../types/spaces';
+import { isSpacesChart } from './spaceChart';
 
 /**
  * Creates a new conversation topic (main Communication resource)
@@ -50,22 +51,31 @@ export async function createConversationTopic(
  * @param medplum - The Medplum client instance
  * @param topicId - The ID of the conversation topic
  * @param message - The message to save
+ * @param sender - The conversation owner for sender-scoped access policies
  * @returns The created Communication resource
  */
-export async function saveMessage(medplum: MedplumClient, topicId: string, message: Message): Promise<Communication> {
-  return medplum.createResource(buildMessageCommunication(topicId, message));
+export async function saveMessage(
+  medplum: MedplumClient,
+  topicId: string,
+  message: Message,
+  sender?: Communication['sender']
+): Promise<Communication> {
+  return medplum.createResource(buildMessageCommunication(topicId, message, sender));
 }
 
 /**
  * Builds a Communication resource for a message (without saving)
  * @param topicId - The ID of the conversation topic
  * @param message - The message to convert
+ * @param sender - The conversation owner for sender-scoped access policies
  * @returns The Communication resource (not saved)
  */
-function buildMessageCommunication(topicId: string, message: Message): Communication {
+function buildMessageCommunication(topicId: string, message: Message, sender?: Communication['sender']): Communication {
   return {
     resourceType: 'Communication',
     status: 'completed',
+    sent: new Date().toISOString(),
+    ...(sender && { sender }),
     identifier: [
       {
         system: 'http://medplum.com/ai-message',
@@ -79,17 +89,39 @@ function buildMessageCommunication(topicId: string, message: Message): Communica
     ],
     payload: [
       {
-        contentString: JSON.stringify({
-          role: message.role,
-          content: message.content,
-          tool_calls: message.tool_calls,
-          tool_call_id: message.tool_call_id,
-          resources: message.resources,
-          componentCode: message.componentCode,
-        }),
+        contentString: serializeMessage(message),
       },
     ],
   };
+}
+
+function serializeMessage(message: Message): string {
+  const { communicationId: _id, ...data } = message;
+  return JSON.stringify({
+    ...data,
+    selectedPatients: data.selectedPatients?.map((patient) =>
+      'resourceType' in patient ? createReference(patient) : patient
+    ),
+  });
+}
+
+export async function saveActionResult(
+  medplum: MedplumClient,
+  message: Message,
+  result: NonNullable<SpacesActionPreview['result']>
+): Promise<void> {
+  if (message.communicationId && message.actionPreview) {
+    await medplum.patchResource('Communication', message.communicationId, [
+      {
+        op: 'replace',
+        path: '/payload/0/contentString',
+        value: serializeMessage({
+          ...message,
+          actionPreview: { ...message.actionPreview, result },
+        }),
+      },
+    ]);
+  }
 }
 
 /**
@@ -111,10 +143,8 @@ const MESSAGE_WINDOW_SIZE = 100;
 /**
  * Loads the most recent messages for a conversation topic, oldest first.
  *
- * Messages are saved one at a time in conversation order and never updated, so creation
- * time is their order. Only the newest MESSAGE_WINDOW_SIZE Communications are fetched. The
- * window is then trimmed to start at a user message, because a window that starts mid-turn
- * would hand the model tool replies with no preceding tool_calls message, which it rejects.
+ * Use sent time to preserve order after confirmations update messages. Start the window
+ * with a user message so the model never receives a tool reply before its tool call.
  * @param medplum - The Medplum client instance
  * @param topicId - The ID of the conversation topic
  * @returns Array of messages in conversation order
@@ -127,7 +157,7 @@ export async function loadConversationMessages(medplum: MedplumClient, topicId: 
   });
 
   const byCreation = (a: Communication, b: Communication): number =>
-    (a.meta?.lastUpdated ?? '').localeCompare(b.meta?.lastUpdated ?? '');
+    (a.sent ?? a.meta?.lastUpdated ?? '').localeCompare(b.sent ?? b.meta?.lastUpdated ?? '');
 
   const messages: Message[] = [];
 
@@ -142,6 +172,10 @@ export async function loadConversationMessages(medplum: MedplumClient, topicId: 
           tool_call_id: data.tool_call_id,
           resources: data.resources,
           componentCode: data.componentCode,
+          chart: isSpacesChart(data.chart) ? data.chart : undefined,
+          selectedPatients: data.selectedPatients,
+          actionPreview: data.actionPreview,
+          communicationId: comm.id,
         });
       } catch (error) {
         if (error instanceof Error) {

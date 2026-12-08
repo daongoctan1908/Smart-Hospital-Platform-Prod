@@ -1,0 +1,15 @@
+{$SPACES_API_HOST} {
+	reverse_proxy api:8103
+}
+
+{$SPACES_ADMIN_HOST} {
+	root * /srv/admin
+	try_files {path} /index.html
+	file_server
+}
+
+{$SPACES_PROVIDER_HOST} {
+	root * /srv/provider
+	try_files {path} /index.html
+	file_server
+}

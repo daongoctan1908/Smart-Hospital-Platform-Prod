@@ -1,11 +1,28 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { MedplumClient } from '@medplum/core';
-import { getDisplayString, getReferenceString, isNotFound, OperationOutcomeError } from '@medplum/core';
-import type { Bundle, Communication, Identifier, Resource, ResourceType } from '@medplum/fhirtypes';
-import type { Message } from '../types/spaces';
+import {
+  createReference,
+  getDisplayString,
+  getReferenceString,
+  isNotFound,
+  OperationOutcomeError,
+} from '@medplum/core';
+import type {
+  Communication,
+  Identifier,
+  OperationOutcome,
+  Parameters,
+  Resource,
+  ResourceType,
+} from '@medplum/fhirtypes';
+import type { Message, SpacesChart } from '../types/spaces';
+import { isSpacesChart, matchesChartSources } from './spaceChart';
+import { getDirectAiMessages } from './spaceDirectAi';
 import type { ReasoningEffort } from './spaceModels';
 import { createConversationTopic, saveMessage } from './spacePersistence';
+import type { SpaceToolContext } from './spaceTools';
+import { runSpaceTool } from './spaceTools';
 
 const fhirRequestToolsId: Identifier = {
   value: 'ai-fhir-request-tools',
@@ -30,51 +47,9 @@ export interface ToolCall {
   };
 }
 
-interface FhirRequestArgs {
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
-  path: string;
-  body?: unknown;
-}
-
 export interface ExecuteToolCallsResult {
   messages: Message[];
   resourceRefs: string[];
-}
-
-async function executeFhirRequest(medplum: MedplumClient, args: FhirRequestArgs): Promise<Resource> {
-  const { method, path, body } = args;
-  switch (method) {
-    case 'GET':
-      return medplum.get(medplum.fhirUrl(path));
-    case 'POST':
-      return medplum.post(medplum.fhirUrl(path), body);
-    case 'PUT':
-      return medplum.put(medplum.fhirUrl(path), body);
-    case 'DELETE':
-      return medplum.delete(medplum.fhirUrl(path));
-    default:
-      throw new Error(`Unsupported HTTP method: ${method}`);
-  }
-}
-
-function extractResourceRefs(result: Resource | Bundle): string[] {
-  const refs: string[] = [];
-  if (result.resourceType === 'Bundle' && result.entry) {
-    for (const entry of result.entry) {
-      if (entry.resource) {
-        const ref = getReferenceString(entry.resource);
-        if (ref) {
-          refs.push(ref);
-        }
-      }
-    }
-  } else {
-    const ref = getReferenceString(result);
-    if (ref) {
-      refs.push(ref);
-    }
-  }
-  return refs;
 }
 
 export class StreamingCodeExtractor {
@@ -150,54 +125,38 @@ function toolErrorMessage(toolCall: ToolCall, message: string, details?: string)
  * carrying the error back to the model instead of throwing.
  * @param medplum - The Medplum client instance
  * @param toolCalls - The tool calls requested by the model
+ * @param context - The patient selections, times and preview for this turn
  * @param onFhirRequest - Called with a short description before each FHIR request runs
  * @returns The tool messages and the references of every resource they returned
  */
 export async function executeToolCalls(
   medplum: MedplumClient,
   toolCalls: ToolCall[],
+  context: SpaceToolContext,
   onFhirRequest?: (request: string) => void
 ): Promise<ExecuteToolCallsResult> {
   const messages: Message[] = [];
   const resourceRefs: string[] = [];
 
-  for (const toolCall of toolCalls) {
-    if (toolCall.function.name === 'fhir_request') {
-      let args: FhirRequestArgs | undefined;
-      try {
-        args =
-          typeof toolCall.function.arguments === 'string'
-            ? (JSON.parse(toolCall.function.arguments) as FhirRequestArgs)
-            : (toolCall.function.arguments as unknown as FhirRequestArgs);
-      } catch (err) {
-        const details = err instanceof Error ? err.message : 'Unknown error';
-        messages.push(toolErrorMessage(toolCall, 'Invalid tool arguments', details));
-        continue;
-      }
-
-      onFhirRequest?.(`${args.method} ${args.path}`);
-
-      try {
-        const result = await executeFhirRequest(medplum, args);
-        resourceRefs.push(...extractResourceRefs(result));
-        messages.push({
-          role: 'tool',
-          tool_call_id: toolCall.id,
-          content: JSON.stringify(result),
-        });
-      } catch (err) {
-        const details = err instanceof Error ? err.message : 'Unknown error';
-        messages.push(toolErrorMessage(toolCall, `Unable to execute ${args.method}: ${args.path}`, details));
-      }
-    } else if (toolCall.function.name === 'set_visualization') {
-      // Acknowledge visualization tool call (handled separately via visualize flag)
+  for (const [index, toolCall] of toolCalls.entries()) {
+    if (index >= 8) {
+      messages.push(toolErrorMessage(toolCall, 'This step reached the tool limit'));
+      continue;
+    }
+    const { name, arguments: args } = toolCall.function;
+    onFhirRequest?.(name.replaceAll('_', ' '));
+    try {
+      const { data, refs } = await runSpaceTool(medplum, name, args, context);
+      resourceRefs.push(...(refs ?? []));
       messages.push({
         role: 'tool',
         tool_call_id: toolCall.id,
-        content: JSON.stringify({ acknowledged: true }),
+        content: JSON.stringify(data),
       });
-    } else {
-      messages.push(toolErrorMessage(toolCall, `Unrecognized tool: ${toolCall.function.name}`));
+    } catch (error) {
+      messages.push(
+        toolErrorMessage(toolCall, `Unable to run ${name}`, error instanceof Error ? error.message : undefined)
+      );
     }
   }
 
@@ -262,6 +221,7 @@ export async function sendToBot(
 export interface StreamingResult {
   content: string;
   code?: string;
+  chart?: SpacesChart;
 }
 
 export async function sendToBotStreaming(
@@ -275,7 +235,6 @@ export async function sendToBotStreaming(
 ): Promise<StreamingResult> {
   const url = medplum.fhirUrl('Bot', await resolveBotId(medplum, botId), '$execute').toString();
   const codeExtractor = new StreamingCodeExtractor();
-
   const response = await fetch(url, {
     method: 'POST',
     headers: {
@@ -299,18 +258,42 @@ export async function sendToBotStreaming(
     throw new Error(`Bot execution failed: ${response.status} - ${errorText}`);
   }
 
+  let chart: SpacesChart | undefined;
+  const content = await readStreamingContent(
+    response,
+    (chunk) => {
+      codeExtractor.process(chunk);
+      onChunk?.(chunk);
+    },
+    (value) => {
+      if (isSpacesChart(value)) {
+        chart = value;
+      }
+    }
+  );
+  return { content, code: codeExtractor.getCode(), ...(chart && { chart }) };
+}
+
+async function readStreamingContent(
+  response: Response,
+  onChunk?: (chunk: string) => void,
+  onChart?: (value: unknown) => void
+): Promise<string> {
   const contentType = response.headers.get('Content-Type') || '';
   const isStreaming = contentType.includes('text/event-stream');
 
   // Handle non-streaming (buffered) JSON response
   if (!isStreaming) {
-    const data = await response.json();
-    const content = data.parameter?.find((p: { name: string }) => p.name === 'content')?.valueString || '';
+    const data: Parameters = await response.json();
+    const content = data.parameter?.find((p) => p.name === 'content')?.valueString || '';
+    const chart = data.parameter?.find((p) => p.name === 'chart')?.valueString;
+    if (chart) {
+      onChart?.(JSON.parse(chart));
+    }
     if (content) {
       onChunk?.(content);
-      codeExtractor.process(content);
     }
-    return { content, code: codeExtractor.getCode() };
+    return content;
   }
 
   // Handle streaming SSE response
@@ -339,12 +322,20 @@ export async function sendToBotStreaming(
         }
 
         if (line.startsWith('data: ')) {
-          const data = line.slice(6);
-          if (!data || data === '[DONE]') {
+          const data = line.slice(6).trim();
+          if (data === '[DONE]') {
+            return fullContent;
+          }
+          if (!data) {
             continue;
           }
 
-          let frame: { error?: unknown; content?: string; choices?: { delta?: { content?: string } }[] };
+          let frame: {
+            error?: unknown;
+            chart?: unknown;
+            content?: string;
+            choices?: { delta?: { content?: string } }[];
+          };
           try {
             frame = JSON.parse(data);
           } catch {
@@ -355,11 +346,13 @@ export async function sendToBotStreaming(
           if (typeof frame.error === 'string') {
             throw new Error(frame.error);
           }
+          if (frame.chart !== undefined) {
+            onChart?.(frame.chart);
+          }
 
           const chunk = frame.content || frame.choices?.[0]?.delta?.content;
           if (chunk) {
             fullContent += chunk;
-            codeExtractor.process(chunk);
             onChunk?.(chunk);
           }
         }
@@ -370,7 +363,7 @@ export async function sendToBotStreaming(
     await reader.cancel().catch(() => undefined);
   }
 
-  return { content: fullContent, code: codeExtractor.getCode() };
+  throw new Error('The Spaces stream closed before completing the response');
 }
 
 /**
@@ -393,6 +386,8 @@ export interface ProcessMessageEvents {
 
 export interface ProcessMessageOptions {
   medplum: MedplumClient;
+  /** Calls the FHIR AI operation directly instead of the Spaces bots. */
+  directAi?: boolean;
   /** The conversation so far, before the user message. Never mutated. */
   messages: Message[];
   /** The message being sent. Its selectedPatients, if any, are added as context. */
@@ -424,7 +419,16 @@ const MAX_AGENT_ITERATIONS = 10;
  * @returns The new topic id (if created), the assistant reply and the full message list
  */
 export async function processMessage(options: ProcessMessageOptions): Promise<ProcessMessageResult> {
-  const { medplum, messages, userMessage, model, reasoningEffort, events = {} } = options;
+  const { medplum, directAi, messages, model, reasoningEffort, events = {} } = options;
+  const profile = medplum.getProfile();
+  if (directAi && !profile?.id) {
+    throw new Error('Sign in to start a Spaces conversation');
+  }
+  const owner = profile ? createReference(profile) : undefined;
+  const userMessage =
+    directAi && !options.userMessage.content?.trim() && options.userMessage.selectedPatients?.length
+      ? { ...options.userMessage, content: 'Summarize the available records for the selected patients.' }
+      : options.userMessage;
   const next: Message[] = [...messages, userMessage];
 
   let topicId = options.topicId;
@@ -434,25 +438,67 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
     events.onTopicCreated?.(newTopic);
   }
 
-  const persist = async (message: Message): Promise<void> => {
-    if (topicId) {
-      await saveMessage(medplum, topicId, message);
-    }
-  };
+  const persist = async (message: Message): Promise<Communication | undefined> =>
+    topicId ? saveMessage(medplum, topicId, message, owner) : undefined;
 
   await persist(userMessage);
 
+  if (directAi) {
+    const { messages: aiMessages, resources } = await getDirectAiMessages(medplum, messages, userMessage);
+    const input: Parameters = {
+      resourceType: 'Parameters',
+      parameter: [
+        { name: 'messages', valueString: JSON.stringify(aiMessages) },
+        { name: 'model', valueString: model },
+        { name: 'api', valueCode: 'chat' },
+      ],
+    };
+    const response = await medplum.wrappedFetch(medplum.fhirUrl('$ai').toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/fhir+json', Accept: 'text/event-stream' },
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) {
+      const outcome: OperationOutcome | undefined = await response.json().catch(() => undefined);
+      if (outcome?.resourceType === 'OperationOutcome') {
+        throw new OperationOutcomeError(outcome);
+      }
+      throw new Error(`AI request failed (${response.status})`);
+    }
+    const content = await readStreamingContent(response, events.onStreamChunk);
+    if (!content.trim()) {
+      throw new Error('The AI model returned an empty response');
+    }
+    const assistantMessage: Message = { role: 'assistant', content, resources };
+    await persist(assistantMessage);
+    return { topicId, assistantMessage, messages: [...next, assistantMessage] };
+  }
+
   const selectedPatients = userMessage.selectedPatients ?? [];
+  const toolContext: SpaceToolContext = {
+    slots: new Map(),
+    selectedPatients: new Set(
+      selectedPatients.map((patient) => getReferenceString(patient)).filter((ref): ref is string => !!ref)
+    ),
+    ambiguousPatients: new Set(),
+  };
+  const requestContext: Message[] = [
+    {
+      role: 'system',
+      content: `Local date: ${new Intl.DateTimeFormat('sv-SE').format(new Date())}. Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`,
+    },
+  ];
   if (selectedPatients.length > 0) {
     const patientLines = selectedPatients.map((p) => {
       const displayName = 'resourceType' in p ? getDisplayString(p) : (p.display ?? 'Unknown');
       return `- ${displayName} (${getReferenceString(p)})`;
     });
-    next.push({
+    requestContext.push({
       role: 'system',
       content: `The user has pre-selected the following patient(s) for this request. Use these patient references when the request involves a patient and do not ask which patient:\n${patientLines.join('\n')}`,
     });
   }
+  const messagesForBot = (): Message[] => [...messages, ...requestContext, ...next.slice(messages.length)];
 
   const allResourceRefs: string[] = [];
   let visualize = false;
@@ -460,7 +506,7 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
   let loopCompleted = false;
 
   for (let iteration = 0; iteration < MAX_AGENT_ITERATIONS; iteration++) {
-    const translatorResponse = await sendToBot(medplum, fhirRequestToolsId, next, model, reasoningEffort);
+    const translatorResponse = await sendToBot(medplum, fhirRequestToolsId, messagesForBot(), model, reasoningEffort);
 
     // No tool calls = bot is done, has final answer
     if (!translatorResponse.toolCalls || translatorResponse.toolCalls.length === 0) {
@@ -484,6 +530,7 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
     const { messages: toolMessages, resourceRefs } = await executeToolCalls(
       medplum,
       translatorResponse.toolCalls,
+      toolContext,
       (request) => events.onFhirRequest?.(`Step ${iteration + 1}: ${request}`)
     );
     next.push(...toolMessages);
@@ -499,6 +546,10 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
 
     // Reset FHIR indicator while bot thinks about next step
     events.onFhirRequest?.(undefined);
+    if (toolContext.preview) {
+      loopCompleted = true;
+      break;
+    }
   }
 
   // The translator bot only decides tool calls and writes little or no prose. Once a
@@ -508,7 +559,7 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
     const result = await sendToBotStreaming(
       medplum,
       resourceSummaryBotSseId,
-      next,
+      messagesForBot(),
       model,
       reasoningEffort,
       events.onStreamChunk
@@ -524,20 +575,29 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
       'The request reached the processing limit before any results could be gathered. Try a more specific question or break it into smaller parts.';
   }
 
-  let componentCode: string | undefined;
-  if (visualize && allResourceRefs.length > 0) {
+  let chart: SpacesChart | undefined = toolContext.reportChart;
+  if (!chart && visualize && allResourceRefs.length > 0) {
     events.onComponentStart?.();
-    const fhirData = await collectFhirData(medplum, allResourceRefs);
+    const chartRefs = [...new Set(allResourceRefs)];
+    const fhirData = await collectFhirData(medplum, chartRefs.slice(0, 100));
     const result = await sendToBotStreaming(
       medplum,
       componentGeneratorBotSseId,
-      next,
+      messagesForBot(),
       model,
       reasoningEffort,
       events.onComponentStreamChunk ?? events.onStreamChunk,
       [{ name: 'fhirData', valueString: JSON.stringify(fhirData) }]
     );
-    componentCode = result.code;
+    if (result.chart && matchesChartSources(result.chart, fhirData)) {
+      chart = result.chart;
+    }
+    if (chart && (chartRefs.length > fhirData.length || toolContext.partial)) {
+      chart = { ...chart, partial: true };
+    }
+    if (!chart) {
+      content = `${content ?? ''}\n\nNo chartable values were present in the returned records.`.trim();
+    }
   }
 
   const uniqueRefs = allResourceRefs.length > 0 ? [...new Set(allResourceRefs)] : undefined;
@@ -545,10 +605,11 @@ export async function processMessage(options: ProcessMessageOptions): Promise<Pr
     role: 'assistant',
     content: content || 'I received your message but was unable to generate a response. Please try again.',
     resources: uniqueRefs,
-    componentCode,
+    chart,
+    actionPreview: toolContext.preview,
   };
 
-  await persist(assistantMessage);
+  assistantMessage.communicationId = (await persist(assistantMessage))?.id;
 
   return {
     topicId,

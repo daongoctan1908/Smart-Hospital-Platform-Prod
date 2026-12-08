@@ -239,10 +239,12 @@ describe('spacePersistence', () => {
         {
           role: 'user',
           content: 'Hello',
+          communicationId: 'comm-1',
         },
         {
           role: 'assistant',
           content: 'Hi there',
+          communicationId: 'comm-2',
         },
       ]);
     });
@@ -298,15 +300,14 @@ describe('spacePersistence', () => {
         role: 'assistant',
         content: 'I can help',
         tool_calls: [{ id: 'call-1', type: 'function' }],
-        tool_call_id: undefined,
         resources: ['Patient/123'],
+        communicationId: 'comm-1',
       });
       expect(messages[2]).toEqual({
         role: 'tool',
         content: '{"result": "success"}',
         tool_call_id: 'call-1',
-        tool_calls: undefined,
-        resources: undefined,
+        communicationId: 'comm-2',
       });
     });
 
@@ -336,6 +337,7 @@ describe('spacePersistence', () => {
         {
           role: 'user',
           content: 'Test',
+          communicationId: 'comm-1',
         },
       ]);
     });
@@ -380,6 +382,7 @@ describe('spacePersistence', () => {
         {
           role: 'user',
           content: 'Hello',
+          communicationId: 'comm-1',
         },
       ]);
     });
@@ -504,7 +507,7 @@ describe('spacePersistence', () => {
   });
 
   describe('loadConversationMessages - ordering', () => {
-    test('orders messages by creation time, oldest first, whatever order the server returns', async () => {
+    test('orders edited messages by sent time and older messages by last updated time', async () => {
       const mockCommunications: (Communication & { id: string })[] = [
         {
           resourceType: 'Communication',
@@ -537,7 +540,8 @@ describe('spacePersistence', () => {
         {
           resourceType: 'Communication',
           id: 'comm-2',
-          meta: { lastUpdated: '2026-01-01T00:00:02.000Z' },
+          sent: '2026-01-01T00:00:02.000Z',
+          meta: { lastUpdated: '2026-01-01T00:00:04.000Z' },
           status: 'completed',
           payload: [
             {

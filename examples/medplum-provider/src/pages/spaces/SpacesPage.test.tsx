@@ -53,7 +53,7 @@ describe('SpacesPage', () => {
     });
 
     expect(screen.getByText('Spaces is not available')).toBeInTheDocument();
-    expect(screen.getByText(/requires both/i)).toBeInTheDocument();
+    expect(screen.getByText(/to be enabled for your project/i)).toBeInTheDocument();
   });
 
   test('shows disabled message when only bots feature is enabled', async () => {
@@ -66,14 +66,14 @@ describe('SpacesPage', () => {
     expect(screen.getByText('Spaces is not available')).toBeInTheDocument();
   });
 
-  test('shows disabled message when only ai feature is enabled', async () => {
+  test('offers direct AI chat when only the ai feature is enabled', async () => {
     medplum.getProject = vi.fn().mockReturnValue({ resourceType: 'Project', id: 'project-123', features: ['ai'] });
 
     await act(async () => {
       setup(['/Spaces']);
     });
 
-    expect(screen.getByText('Spaces is not available')).toBeInTheDocument();
+    expect(screen.getByText('Ask a question or select patients to summarize recent records.')).toBeInTheDocument();
   });
 
   test('renders SpaceInbox with no topicId when at root', async () => {

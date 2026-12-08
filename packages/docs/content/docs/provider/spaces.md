@@ -6,17 +6,17 @@ docs_tags: [provider, ai, spaces, bots, communications]
 keywords: [Spaces, $ai, OpenAI, FHIR agent, AI assistant, Medplum Provider, ai-fhir-request-tools]
 ---
 
-Spaces is the in-app AI assistant in [Medplum Provider](https://provider.medplum.com). A user types a question in natural language; under the hood a chain of Medplum [bots](/docs/bots) translates the question into FHIR API calls, executes them against the project, summarizes the results in the chat, and optionally renders a generated chart inside the same view.
+Spaces is the in-app AI assistant in [Medplum Provider](https://provider.medplum.com). It can answer questions and summarize FHIR records through the project's configured AI model. The [bot workflow](/docs/bots) also supports model-directed FHIR requests and generated charts.
 
-The Provider app source lives in [`examples/medplum-provider`](https://github.com/medplum/medplum/tree/main/examples/medplum-provider). The three bots behind the chat input are installed by the Medplum team. Use this page to set Spaces up in your own project, understand what it does behind the chat input, and tune the parts that are designed to be tuned.
+The Provider app source lives in [`examples/medplum-provider`](https://github.com/medplum/medplum/tree/main/examples/medplum-provider). Self-hosted projects can run this workflow locally with the three [demo bot implementations](https://github.com/medplum/medplum/tree/main/examples/medplum-demo-bots/src/spaces) or use the [FHIR AI operation directly](#run-spaces-with-the-fhir-ai-operation).
 
-{{< warning title="Medplum Team Setup Required" >}}
-Spaces requires setup by the Medplum team: the `ai` and `bots` project features, plus the three Spaces bots themselves. [Contact us](mailto:info+spaces@medplum.com?subject=Spaces%20for%20Medplum) to enable Spaces for your project.
+{{< warning title="Medplum Team Setup for Spaces Bots" >}}
+The bot workflow uses the `ai` and `bots` project features and three Spaces bots. For Medplum-hosted projects, [contact the Medplum team](mailto:info+spaces@medplum.com?subject=Spaces%20for%20Medplum). For a local synthetic project, follow the Provider README and run `examples/medplum-demo-bots/scripts/setup-spaces-local.mjs`.
 {{< /warning >}}
 
-The assistant's behavior – what it says, what it refuses, which FHIR strategies it uses, how it summarizes, what charts it favors – is determined by three [`Communication`](/docs/api/fhir/resources/communication) resources that you author for your deployment. Spaces ships without canonical prompts on purpose: the right behavior depends on what your clinic plans to use the feature for. See [Author System Prompt Communications](#author-system-prompt-communications) below.
+The bot workflow takes its prompts from three [`Communication`](/docs/api/fhir/resources/communication) resources. See [Author System Prompt Communications](#author-system-prompt-communications) to tailor the prompts to your workflow.
 
-The feature is reachable at `/Spaces/Communication` in the Provider app. It is gated on the project having both the `ai` and `bots` features enabled.
+Open `/Spaces/Communication` in the Provider app after enabling the `ai` project feature.
 
 <div class="responsive-iframe-wrapper">
   <iframe width="560" height="315" src="https://www.youtube.com/embed/f2Hv79Irew8"
@@ -28,41 +28,52 @@ The feature is reachable at `/Spaces/Communication` in the Provider app. It is g
 
 ## What You Can Do With Spaces
 
-The translator bot can issue any FHIR request the requester's AccessPolicy permits, so the practical capability surface is broad. Typical prompts fall into a few categories:
+The translator selects from bounded tools. Provider runs searches using the current clinician's session. Typical prompts include these requests.
 
 - Search and lookup – "Find the patient John Smith." "Which patients are scheduled with Dr. Chen this week?"
 - Clinical summary – "Summarize Maria Garcia's last three encounters." "What medications is this patient on?"
 - Visualize trends – "Show a growth chart for this patient." "Plot hemoglobin A1c over the last two years."
-- Operational reporting – "Chart provider utilization across the clinic for the past month." "How many lab orders did we place last week?"
+- Operational reporting – "Show utilization by practitioner for the past month." "How many laboratory requests were recorded last week?"
 - Schedule and tasks – "Schedule a follow-up with Dr. Patel next Tuesday at 10am." "Create a task to fax the imaging report to the referring provider."
 - Orders and updates – "Order a CBC for this patient." "Place a referral to cardiology." "Update the patient's phone number to 555-0142."
 
-The first four bullets are read-only and end at the summary bot. The visualization and reporting prompts additionally invoke the visualizer bot to render an interactive chart in the side panel. The last two bullets trigger live FHIR writes through the same loop.
-
-{{< warning >}}
-Writes happen as soon as the loop reaches them. Treat clinically significant prompts (orders, referrals, status changes) the same way you would any draft – review the resulting resource before relying on it, and consider giving Spaces users AccessPolicies that do not include write access to high-risk resource types.
-{{< /warning >}}
+The visualizer presents quantitative observation trends and counts by status. The reporting tools use all permitted pages for the selected scope and calculate provider utilization as booked minutes divided by open minutes. A clinician reviews and confirms each proposed write. The server verifies permissions and resource versions and saves an audit record. In the configured synthetic staging project, confirmed approvals send laboratory and referral requests to a simulated receiver and display its response.
 
 ## How Spaces Works
 
-Spaces is not a single AI call. Each user prompt drives a short pipeline of bots and a tool-use loop:
+In the bot workflow, each user prompt drives a pipeline of bots that can make several FHIR requests.
 
 ```mermaid
 flowchart TD
   U[User message] --> T[ai-fhir-request-tools<br/>translator bot]
-  T -->|tool_calls + visualize flag| X[Provider UI executes each<br/>fhir_request against the FHIR API]
+  T -->|tool_calls + visualize flag| X[Provider runs allowed search and preview tools]
   X -->|loop up to 10 iterations| T
+  X -->|write preview| P[Review the proposed change]
+  P -->|explicit confirmation| W[Validate and apply the approved action]
   T -->|no tool calls| S[ai-resource-summary-sse<br/>streaming summary bot]
   S -->|visualize = false| O1[Stream text into the chat]
   S -->|visualize = true| V[ai-component-generator-sse<br/>chart generator bot]
-  V --> O2[JSX Chart component<br/>rendered in side panel]
+  V --> O2[Validated chart data rendered in side panel]
 ```
 
 Three things to keep in mind:
 
-- The Provider UI, not the bots, executes the FHIR requests that the translator suggests. Every request runs under the signed-in user's access policies, so the assistant can never read or write resources the user could not access directly.
-- The bots are the only thing that talks to OpenAI. The browser never sees the OpenAI API key. All AI traffic flows through the server-side [`$ai` operation](/docs/ai/ai-operation), which reads the key from project secrets.
+- Provider makes the FHIR requests under the signed-in user's access policies. The model can request a preview. The confirmation endpoint is called from the review card.
+- The server-side [`$ai` operation](/docs/ai/ai-operation) reads `OPENAI_API_KEY` from the active project's secrets.
 - Conversation history is persisted as [`Communication`](/docs/api/fhir/resources/communication) resources, so transcripts are searchable, auditable, and survive a page reload.
+
+## Run Spaces with the FHIR AI Operation
+
+On a self-hosted project, Spaces can call the FHIR `$ai` operation directly. It streams replies and saves the conversation as `Communication` resources.
+
+1. In the [Super Admin Project](/docs/self-hosting/super-admin-guide), enable the `ai` feature on the target project. If the project also uses `bots`, add the Boolean project setting `spacesDirectAi` with value `true` to select direct AI for Spaces.
+2. Add `OPENAI_API_KEY` to the target project's secrets. For an OpenAI-compatible Chat Completions endpoint, also set `LLM_BASE_URL` to its API base URL.
+3. In project settings, set `aiModels` to a JSON array of `{ "value": "model-id", "label": "Display name" }` entries using model IDs from your provider.
+4. Sign in to Medplum Provider as a practitioner on that project, open **Spaces**, and send a test message. Select synthetic patients in the composer to verify that summaries include links to the FHIR records used.
+
+Direct AI can summarize recent encounters, conditions, observations, medication requests, and allergies for up to five patients selected for the current message. The searches use the practitioner's Medplum session and send up to five records per type and patient to the configured model. Select patients again on a follow-up when the model needs their records. The direct workflow supports text replies and links to resources. Resource updates and generated charts use the bot workflow below.
+
+Configure the project's [access policies](/docs/access/access-policies) for `Communication` before enabling Spaces in a shared project. Spaces stores the owner's profile as `sender` on the conversation and its messages, so a policy with `Communication?sender=%profile` can scope transcript access to its owner. Give users read access to the prompt Communications when the project uses the demo bots.
 
 ## Prerequisites
 
@@ -70,7 +81,7 @@ Three things to keep in mind:
 
 Spaces requires the `ai` and `bots` features on your Medplum project. Both are disabled by default. Contact info@medplum.com to enable them on your account; project administrators cannot toggle these features directly.
 
-The Provider app's Spaces page short-circuits if either feature is missing, and the `$ai` operation rejects the request server-side if `ai` is not enabled.
+Provider defaults to the bot workflow when both features are enabled. The `$ai` operation requires the `ai` project feature.
 
 The optional `ai-realtime` feature enables voice input in the chat UI. See [Voice Input](#voice-input) below.
 
@@ -78,11 +89,11 @@ The optional `ai-realtime` feature enables voice input in the chat UI. See [Voic
 
 Add your OpenAI key as a project secret named `OPENAI_API_KEY`. The `$ai` operation reads it from the project on every call and forwards it to OpenAI's chat completions endpoint. It is never sent to the client.
 
-You must be a project administrator to add secrets. In the [Medplum App](https://app.medplum.com):
+You must be a project administrator to add secrets. Use the Medplum App connected to the same API as Provider, and select the project used by Spaces. On Medplum Cloud, open [Medplum App](https://app.medplum.com).
 
-1. Open Project Admin (left sidebar, or [app.medplum.com/admin/project](https://app.medplum.com/admin/project)).
-2. Click the Secrets tab.
-3. Click Add and enter `OPENAI_API_KEY` as the name, `string` as the type, and your OpenAI key as the value.
+1. Open **Project Admin → Secrets**.
+2. Click **Add**, enter `OPENAI_API_KEY` as the name, select `string` as the type, and paste your OpenAI key as the value.
+3. Click **Save**. Send a test message in Spaces while signed in to that project.
 
 See [Bot Secrets](/docs/bots/bot-secrets) for the same workflow described in more detail.
 
@@ -92,15 +103,15 @@ If the key is missing, the `$ai` operation returns `OpenAI API key not configure
 
 ### Request The Spaces Bots
 
-Spaces depends on three bots that the Medplum team installs in your project. [Contact us](mailto:info+spaces@medplum.com?subject=Spaces%20for%20Medplum) to have them provisioned.
+Install the three demo bots in a local project using the Provider README. For a hosted project, [contact the Medplum team](mailto:info+spaces@medplum.com?subject=Spaces%20for%20Medplum) to provision the hosted bots.
 
 The Provider UI resolves each bot by `Identifier` (system `https://www.medplum.com/bots`), so the identifier values below are load-bearing. They are worth knowing: the same values name the system-prompt Communications you author in the next section, and they are the first thing to check when a Spaces turn silently fails.
 
-| Identifier Value             | Role                                                                |
-| ---------------------------- | ------------------------------------------------------------------- |
-| `ai-fhir-request-tools`      | Translator. Emits `fhir_request` tool calls and a `visualize` flag.  |
-| `ai-resource-summary-sse`    | Streaming summary bot (Server-Sent Events).                          |
-| `ai-component-generator-sse` | Streaming Recharts / Mantine `Chart()` JSX generation.               |
+| Identifier Value             | Role                                                        |
+| ---------------------------- | ----------------------------------------------------------- |
+| `ai-fhir-request-tools`      | Translator. Emits typed tool calls and a `visualize` flag.  |
+| `ai-resource-summary-sse`    | Streaming summary bot (Server-Sent Events).                 |
+| `ai-component-generator-sse` | Streams a structured chart specification and measured data. |
 
 Once the bots are installed, you can confirm the wiring in the [Medplum App](https://app.medplum.com): each [`Bot`](/docs/api/fhir/medplum/bot) resource should carry an `identifier` entry whose `system` is `https://www.medplum.com/bots` and whose `value` matches the table above. A missing or mistyped value silently breaks the feature.
 
@@ -110,11 +121,11 @@ Each of the three Spaces bots loads its system prompt from a [`Communication`](/
 
 Three Communications are required, one per bot. The identifier system is `http://medplum.com/ai-spaces`; the value matches the bot identifier value used by the Provider UI.
 
-| Bot                          | Prompt Communication `identifier.value` | Payload Shape                                                                                                                                                                                                                  |
-| ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Bot                          | Prompt Communication `identifier.value` | Payload Shape                                                                                                                                                                                                                                                |
+| ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ai-fhir-request-tools`      | `ai-fhir-request-tools`                 | Both payloads are required. `payload[0]` is the system prompt. `payload[1]` is a profile-context template; any `{{ref}}` is replaced at request time with the requester's reference string (for example, `Practitioner/abc-123`) and appended to the prompt. |
-| `ai-resource-summary-sse`    | `ai-resource-summary-sse`               | `payload[0]` is the system prompt. No profile-context template.                                                                                                                                                                |
-| `ai-component-generator-sse` | `ai-component-generator-sse`            | `payload[0]` is the system prompt. No profile-context template.                                                                                                                                                                |
+| `ai-resource-summary-sse`    | `ai-resource-summary-sse`               | `payload[0]` is the system prompt. No profile-context template.                                                                                                                                                                                              |
+| `ai-component-generator-sse` | `ai-component-generator-sse`            | `payload[0]` is the system prompt. No profile-context template.                                                                                                                                                                                              |
 
 If any Communication is missing, the corresponding bot throws (`"... system prompt is not available"`) and that part of the loop fails: a missing translator prompt stops the user's message; a missing summary prompt leaves the chat without narration; a missing visualizer prompt leaves the chart panel empty.
 
@@ -124,14 +135,9 @@ The example below seeds all three Communications. The bodies are thin but functi
 
 ### Default Prompts And Overrides
 
-If Spaces has been set up in your project, default base prompts are already in place for all three bots, so you don't need to author all three Communication resources yourself before Spaces works.
+The local setup script seeds three project-owned prompts and keeps existing prompt content when run again. The demo bots resolve prompts from the project running Spaces.
 
-Because of this, a search for a prompt Communication by identifier can return two matches: the default base prompt, and, once you've created one, your own override with the same identifier. The bots resolve this with a preference rule rather than assuming a single match: they search by identifier, then prefer whichever result's `meta.project` equals the current project, falling back to the most recently updated match if no override exists.
-
-In practice:
-
-- With no override, the default base prompt is used automatically.
-- Once you create a Communication with the same identifier, it takes over immediately for your users – you don't need to edit or delete the default one.
+Hosted setups may also return base prompts from a linked project. Author a project-owned `Communication` for a hosted override.
 
 ## Conversation Data Model
 
@@ -141,13 +147,13 @@ Each conversation in Spaces is a small tree of [`Communication`](/docs/api/fhir/
 
 One per conversation. Created on the user's first message.
 
-| Field            | Value                                                                            |
-| ---------------- | -------------------------------------------------------------------------------- |
-| `identifier`     | system `http://medplum.com/ai-message`, value `ai-message-topic`                 |
-| `sender`         | Reference to the user who started the conversation                               |
-| `status`         | `in-progress`                                                                    |
-| `topic.text`     | First 100 characters of the user's first message, used as the sidebar title      |
-| `note[0].text`   | JSON-encoded `{ "model": "..." }` capturing the model chosen for the conversation |
+| Field          | Value                                                                             |
+| -------------- | --------------------------------------------------------------------------------- |
+| `identifier`   | system `http://medplum.com/ai-message`, value `ai-message-topic`                  |
+| `sender`       | Reference to the user who started the conversation                                |
+| `status`       | `in-progress`                                                                     |
+| `topic.text`   | First 100 characters of the user's first message, used as the sidebar title       |
+| `note[0].text` | JSON-encoded `{ "model": "..." }` capturing the model chosen for the conversation |
 
 {{< code-example file="packages/examples/src/provider/spaces-examples.ts" language="ts" blocks="loadRecentTopicsTs" >}}
 
@@ -157,14 +163,14 @@ The Provider UI filters by `sender` so users only see their own conversations in
 
 One per turn (user, assistant, tool). Each is linked to its topic by `partOf`.
 
-| Field                       | Value                                                                                                                                                                                              |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identifier`                | system `http://medplum.com/ai-message`, value `ai-message`                                                                                                                                          |
-| `partOf[0].reference`       | `Communication/<topic-id>`                                                                                                                                                                          |
-| `status`                    | `completed`                                                                                                                                                                                         |
-| `payload[0].contentString`  | JSON of `{ role, content, tool_calls, tool_call_id, resources, componentCode }`                                                                                                                     |
+| Field                      | Value                                                                           |
+| -------------------------- | ------------------------------------------------------------------------------- |
+| `identifier`               | system `http://medplum.com/ai-message`, value `ai-message`                      |
+| `partOf[0].reference`      | `Communication/<topic-id>`                                                      |
+| `status`                   | `completed`                                                                     |
+| `payload[0].contentString` | JSON of `{ role, content, tool_calls, tool_call_id, resources, componentCode }` |
 
-Messages are saved one at a time in conversation order and never updated, so `meta.lastUpdated` is their order; the Provider UI loads the newest 100. It persists every tool call and tool response on its own message so a mid-loop failure leaves a readable transcript.
+Provider loads the newest 100 messages and orders them by their original `sent` time when present. It persists tool calls and responses as separate messages. When a confirmation updates a message, its original `sent` time preserves the conversation order.
 
 {{< code-example file="packages/examples/src/provider/spaces-examples.ts" language="ts" blocks="loadConversationMessagesTs" >}}
 
@@ -174,14 +180,14 @@ All three bots are thin wrappers over [`$ai`](/docs/ai/ai-operation). They accep
 
 ### FHIR Translator Bot
 
-`ai-fhir-request-tools`. Converts the conversation history into one or more `fhir_request` tool calls. Each call carries an HTTP method (`GET` / `POST` / `PUT` / `DELETE`), a FHIR path, and an optional body. The bot also reports a `visualize` boolean, derived from the tool-call arguments, that tells the UI whether the final answer should be rendered as a chart.
+`ai-fhir-request-tools`. Selects named tools with validated arguments. Provider runs patient lookup, clinical and operational searches, scheduling searches, reports, and action previews with the current user session. The bot returns a `visualize` flag when it requests the chart bot for returned records. Confirmation is available from the review card.
 
 Inputs:
 
-| Parameter  | Type          | Required | Description                                                                  |
-| ---------- | ------------- | -------- | ---------------------------------------------------------------------------- |
-| `messages` | `valueString` | Yes      | JSON-encoded conversation history (OpenAI chat format).                      |
-| `model`    | `valueString` | No       | OpenAI model to use. Defaults to `gpt-4` if omitted. The shipping Provider UI always passes a model from the chat-input dropdown, so this default only applies when you invoke the bot directly. |
+| Parameter  | Type          | Required | Description                                             |
+| ---------- | ------------- | -------- | ------------------------------------------------------- |
+| `messages` | `valueString` | Yes      | JSON-encoded conversation history (OpenAI chat format). |
+| `model`    | `valueString` | Yes      | OpenAI model selected in the Provider composer.         |
 
 Outputs: `content` (string, may be null when the model only returns tool calls), `tool_calls` (JSON array of `{ id, function: { name, arguments } }`), and `visualize` (boolean).
 
@@ -199,11 +205,11 @@ Outputs: `content` (the narration), streamed as SSE chunks.
 
 ### FHIR Visualizer Bot
 
-`ai-component-generator-sse`. Only invoked when the translator set `visualize=true` at least once during the loop. Receives the resolved FHIR resources and produces a self-contained `function Chart()` React component, streamed to the UI inside a fenced code block. The generated component uses pre-scoped [Recharts](https://recharts.org) primitives (line, bar, area, pie, scatter, composed) and [Mantine](https://mantine.dev) layout primitives – no `import` statements required.
+`ai-component-generator-sse`. When the translator requests a visualization for returned records, this bot builds structured line or bar chart data from accessible FHIR resources. The dedicated report and observation tools can also produce structured charts directly from their results.
 
 Inputs: `messages`, `model`, and `fhirData` (`valueString`, JSON array of resolved FHIR resources collected during the loop).
 
-Outputs: a streamed JSX code block that the Provider UI parses with a small streaming code extractor and renders in the right-hand panel of the chat view.
+Outputs: a structured chart event. Provider validates the data and renders it with Recharts.
 
 ## The Agent Loop
 
@@ -213,9 +219,9 @@ The loop in [`spaceMessaging.ts`](https://github.com/medplum/medplum/blob/main/e
 
 1. Invoke the translator with the current conversation.
 2. If it returns no tool calls, exit the loop with its `content` as the final answer.
-3. If it returns tool calls, execute each `fhir_request` against the FHIR API (`GET` / `POST` / `PUT` / `DELETE`), append the responses to the conversation, and go back to step 1.
+3. If it returns tool calls, run the named, allowlisted tools. Append the responses to the conversation and go back to step 1. A successfully prepared change ends the loop and displays the preview.
 
-While the loop runs the UI surfaces the active call as `Step N: <METHOD> <path>` so users can see what the model is doing in real time.
+While the loop runs, Provider shows the active tool name.
 
 ### Iteration Cap
 
@@ -231,7 +237,7 @@ If you find users routinely hitting the cap, tighten the translator system promp
 
 ### Streaming Behavior
 
-The summary and visualizer bots stream their output as Server-Sent Events from OpenAI through `$ai` to the browser, so users see the narration appear word-by-word and the chart code render as it is generated. Tool calls run only on the non-streaming path – this is a constraint of OpenAI's streaming protocol, surfaced in the [`$ai` operation docs](/docs/ai/ai-operation).
+The summary bot streams text via the server's `$ai` operation. The chart bot returns validated data over SSE for Provider to render with Recharts. Existing chat history that contains JSX displays that content as text.
 
 ### Model Selection
 
@@ -241,7 +247,7 @@ The dropdown contents are driven by a project setting named `aiModels`, so admin
 
 ```json
 [
-  { "value": "gpt-5.5", "label": "GPT-5.5" },
+  { "value": "gpt-6-luna", "label": "GPT-6 Luna" },
   { "value": "my-litellm-model", "label": "Custom (LiteLLM)" }
 ]
 ```
@@ -272,9 +278,9 @@ Do not edit the default base prompts in place (see [Default Prompts And Override
 
 Guidance per bot:
 
-- Translator (`ai-fhir-request-tools`). Keep the instruction telling the model to use the `fhir_request` tool for every FHIR operation – removing it lets the model invent results. Append clinic-specific guidance rather than rewriting the whole prompt. Use `payload[1]` for anything that depends on the requester; `{{ref}}` is the only per-user context the bot has by default.
+- Translator (`ai-fhir-request-tools`). Guide the model to use the supported lookup and preview tools. Use `payload[1]` for requester-specific context through `{{ref}}`.
 - Summary (`ai-resource-summary-sse`). Tune narration depth, terminology, and whether the bot mentions resource IDs or sticks to clinical content. This prompt also sets the tone users hear most.
-- Visualizer (`ai-component-generator-sse`). Bias toward specific chart types or labelling conventions for your specialty, and remind the model that only the pre-scoped Recharts and Mantine components are available – it must not write `import` statements.
+- Visualizer (`ai-component-generator-sse`). Guide the choice between observation trends and counts by status. Chart values come from the FHIR records returned by the user's queries.
 
 {{< warning >}}
 A prompt that contradicts the tool schema (for example, telling the translator not to call any tools) will break the loop in subtle ways – the translator returns plain text, the summary bot gets no tool responses to narrate, and the chat shows a generic "I was unable to generate a response" message. Test prompt changes against representative user questions before rolling them out.
@@ -282,7 +288,7 @@ A prompt that contradicts the tool schema (for example, telling the translator n
 
 ## Security And Cost
 
-- The OpenAI API key lives only in `Project.secret`. The browser cannot read it, and bots receive it only inside their handler scope.
+- OpenAI credentials are managed in **Project Admin → Secrets** for the active project on local and deployed instances.
 - AccessPolicy applies to every FHIR request the loop executes. The assistant cannot read or write resources the requester is not entitled to. Audit-sensitive deployments should also use AccessPolicies to restrict which accounts can execute the Spaces bots.
 - Every loop iteration is one OpenAI call. A user asking a multi-hop question can drive five to ten model calls per prompt. Monitor your OpenAI usage dashboard and consider rate-limiting the bot endpoints in production.
 - All Spaces activity is recorded as standard FHIR [`AuditEvent`](/docs/api/fhir/resources/auditevent) resources, the same way every other Medplum write is.

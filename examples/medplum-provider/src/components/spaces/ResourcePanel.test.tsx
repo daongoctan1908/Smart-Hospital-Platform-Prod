@@ -12,7 +12,8 @@ import type {
 } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { randomUUID } from 'crypto';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
@@ -131,6 +132,65 @@ describe('ResourcePanel', () => {
     await waitFor(() => {
       expect(screen.getByTestId('resource-panel')).toBeInTheDocument();
     });
+  });
+
+  test('can reopen a simulated delivery retry after cancelling its preview', async () => {
+    const originalPreview = {
+      kind: 'service-request-review',
+      token: 'first-review',
+      details: { description: 'Synthetic lab order' },
+      expiresAt: Date.now() + 60_000,
+    };
+    const post = vi
+      .spyOn(medplum, 'post')
+      .mockResolvedValueOnce({
+        parameter: [{ name: 'preview', valueString: JSON.stringify(originalPreview) }],
+      })
+      .mockResolvedValueOnce({
+        parameter: [{ name: 'result', valueString: '{"status":"cancelled"}' }],
+      })
+      .mockResolvedValueOnce({
+        parameter: [{ name: 'preview', valueString: JSON.stringify({ ...originalPreview, token: 'second-review' }) }],
+      })
+      .mockResolvedValueOnce({
+        parameter: [
+          {
+            name: 'result',
+            valueString: JSON.stringify({
+              status: 'confirmed',
+              reference: 'ServiceRequest/sr-retry',
+              delivery: { status: 'accepted', receipt: 'synthetic-receipt' },
+            }),
+          },
+        ],
+      });
+    const order: ServiceRequest = {
+      resourceType: 'ServiceRequest',
+      id: 'sr-retry',
+      status: 'on-hold',
+      intent: 'proposal',
+      subject: { reference: 'Patient/synthetic-patient' },
+      meta: { tag: [{ system: 'https://medplum.com/fhir/CodeSystem/spaces-action', code: 'simulation' }] },
+      extension: [
+        {
+          url: 'https://medplum.com/fhir/StructureDefinition/spaces-simulation-dispatch',
+          extension: [{ url: 'status', valueCode: 'pending' }],
+        },
+      ],
+    };
+    setup(order);
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Duyệt gửi lại' }));
+    const first = await screen.findByRole('region', { name: 'Clinical approval for simulation' });
+    await user.click(within(first).getByRole('button', { name: 'Cancel' }));
+    expect(post).toHaveBeenNthCalledWith(2, medplum.fhirUrl('$spaces-cancel'), { token: 'first-review' });
+
+    await user.click(await screen.findByRole('button', { name: 'Duyệt gửi lại' }));
+    const second = await screen.findByRole('region', { name: 'Clinical approval for simulation' });
+    await user.click(within(second).getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText(/Mã phản hồi synthetic-receipt/)).toBeVisible();
+    expect(post).toHaveBeenNthCalledWith(4, medplum.fhirUrl('$spaces-confirm'), { token: 'second-review' });
   });
 
   test('renders EncounterChart for Encounter resource', async () => {

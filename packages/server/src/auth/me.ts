@@ -7,6 +7,7 @@ import type {
   Login,
   Project,
   ProjectMembership,
+  ProjectSetting,
   Reference,
   User,
   UserConfiguration,
@@ -104,6 +105,16 @@ export async function meHandler(req: Request, res: Response): Promise<void> {
     };
   }
 
+  const spacesSettings = project.setting?.flatMap(({ name, valueString, valueBoolean }): ProjectSetting[] => {
+    if (name === 'aiModels' && typeof valueString === 'string') {
+      return [{ name, valueString }];
+    }
+    if (name === 'spacesDirectAi' && typeof valueBoolean === 'boolean') {
+      return [{ name, valueBoolean }];
+    }
+    return [];
+  });
+
   const result = {
     user: user
       ? {
@@ -121,6 +132,7 @@ export async function meHandler(req: Request, res: Response): Promise<void> {
       description: project.description,
       strictMode: project.strictMode,
       superAdmin: project.superAdmin,
+      setting: spacesSettings?.length ? spacesSettings : undefined,
     },
     membership: {
       resourceType: 'ProjectMembership',

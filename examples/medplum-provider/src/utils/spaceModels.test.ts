@@ -17,8 +17,8 @@ function mockMedplum(setting?: ProjectSetting[]): MedplumClient {
 }
 
 describe('getProjectModels', () => {
-  test('returns defaults when no project setting', () => {
-    expect(getProjectModels(mockMedplum())).toEqual(DEFAULT_MODELS);
+  test('offers only GPT-6 Luna and Astra by default', () => {
+    expect(getProjectModels(mockMedplum()).map(({ value }) => value)).toEqual(['gpt-6-luna', 'gpt-6-astra']);
   });
 
   test('returns defaults when aiModels setting absent', () => {
@@ -72,8 +72,8 @@ describe('getDefaultModel', () => {
     ).toBe('a');
   });
 
-  test('falls back to built-in default when empty', () => {
-    expect(getDefaultModel([])).toBe(DEFAULT_MODELS[0].value);
+  test('defaults to GPT-6 Luna when the model list is empty', () => {
+    expect(getDefaultModel([])).toBe('gpt-6-luna');
   });
 });
 

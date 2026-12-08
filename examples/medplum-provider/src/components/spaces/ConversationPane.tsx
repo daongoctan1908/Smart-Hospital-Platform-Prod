@@ -32,6 +32,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { UseSpacesConversationResult } from '../../hooks/useSpacesConversation';
 import { PromptComposer } from '../../pages/spaces/PromptComposer';
 import type { GeneratedComponent, Message } from '../../types/spaces';
+import { ActionPreviewCard } from './ActionPreviewCard';
 import { ComponentPreview } from './ComponentPreview';
 import { Markdown } from './Markdown';
 import { ResourceBox } from './ResourceBox';
@@ -58,6 +59,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
     streamingContent,
     streamingComponentCode,
     generatedComponent,
+    directAi,
     models,
     model,
     setModel,
@@ -208,7 +210,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
   }, [messages]);
 
   return (
-    <>
+    <div className={classes.conversationLayout}>
       {/* Main Chat Area */}
       <div className={classes.chatContainer}>
         <div className={classes.chatHeader}>
@@ -236,7 +238,9 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
                 How can I help you today?
               </Text>
               <Text c="dimmed" size="sm" maw={400}>
-                I can help you search for patients, create resources, or answer clinical questions.
+                {directAi
+                  ? 'Ask a question or select patients to summarize recent records.'
+                  : 'I can help you search for patients, create resources, or answer clinical questions.'}
               </Text>
             </div>
           ) : (
@@ -245,7 +249,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
               viewportRef={scrollViewportRef}
               onScrollPositionChange={handleScrollPositionChange}
             >
-              <Stack gap="xl" py="xl" px={52} w="100%" maw={864} mx="auto">
+              <Stack gap="xl" py="xl" mx="auto" className={classes.conversationMessages}>
                 {visibleMessages.map((message, index) => {
                   // FHIR tool calls — show each request paired with its response
                   if (message.role === 'assistant' && message.tool_calls && !message.content) {
@@ -342,7 +346,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
                           ))}
                         </Stack>
                       )}
-                      {message.content && (
+                      {message.content && !message.actionPreview && (
                         <div className={classes.messageContent}>
                           {message.role === 'assistant' ? (
                             <Markdown>{message.content}</Markdown>
@@ -351,14 +355,24 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
                           )}
                         </div>
                       )}
-                      {message.componentCode && (
+                      {message.actionPreview && (
+                        <ActionPreviewCard
+                          message={{ ...message, actionPreview: message.actionPreview }}
+                          openResource={(ref) => openResource(ref, false)}
+                        />
+                      )}
+                      {(message.chart || message.componentCode) && (
                         <Stack gap="xs" mt="sm" w={300} ml={message.role === 'assistant' ? 0 : 'auto'}>
                           <Paper
                             withBorder
                             p="sm"
                             style={{ cursor: 'pointer' }}
                             onClick={() =>
-                              openComponent({ code: message.componentCode as string, resources: message.resources })
+                              openComponent({
+                                chart: message.chart,
+                                code: message.componentCode,
+                                resources: message.resources,
+                              })
                             }
                           >
                             <Group gap="sm" wrap="nowrap">
@@ -366,46 +380,49 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
                                 <IconCode size={20} />
                               </ThemeIcon>
                               <Text size="sm" fw={600} c="violet.7">
-                                View Component
+                                {message.chart ? 'View chart' : 'View archived code'}
                               </Text>
                             </Group>
                           </Paper>
                         </Stack>
                       )}
-                      {message.resources && message.resources.length > 0 && !message.componentCode && (
-                        <Stack gap="xs" mt="sm" w={300} ml={message.role === 'assistant' ? 0 : 'auto'}>
-                          {message.resources.length <= 2 ? (
-                            message.resources.map((resourceRef, idx) => (
-                              <ResourceBox
-                                key={idx}
-                                resourceReference={resourceRef}
-                                onClick={(ref) => openResource(ref, false)}
-                              />
-                            ))
-                          ) : (
-                            <Paper
-                              withBorder
-                              p="sm"
-                              style={{ cursor: 'pointer' }}
-                              onClick={() => {
-                                setComponentPanelOpen(false);
-                                setSelectedResource(undefined);
-                                setResourceFromComponent(false);
-                                setSelectedResources(message.resources);
-                              }}
-                            >
-                              <Group gap="sm" wrap="nowrap">
-                                <ThemeIcon size="lg" variant="light" color="violet">
-                                  <IconList size={20} />
-                                </ThemeIcon>
-                                <Text size="sm" fw={600} c="violet.7">
-                                  {message.resources.length} results
-                                </Text>
-                              </Group>
-                            </Paper>
-                          )}
-                        </Stack>
-                      )}
+                      {message.resources &&
+                        message.resources.length > 0 &&
+                        !message.chart &&
+                        !message.componentCode && (
+                          <Stack gap="xs" mt="sm" w={300} ml={message.role === 'assistant' ? 0 : 'auto'}>
+                            {message.resources.length <= 2 ? (
+                              message.resources.map((resourceRef, idx) => (
+                                <ResourceBox
+                                  key={idx}
+                                  resourceReference={resourceRef}
+                                  onClick={(ref) => openResource(ref, false)}
+                                />
+                              ))
+                            ) : (
+                              <Paper
+                                withBorder
+                                p="sm"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => {
+                                  setComponentPanelOpen(false);
+                                  setSelectedResource(undefined);
+                                  setResourceFromComponent(false);
+                                  setSelectedResources(message.resources);
+                                }}
+                              >
+                                <Group gap="sm" wrap="nowrap">
+                                  <ThemeIcon size="lg" variant="light" color="violet">
+                                    <IconList size={20} />
+                                  </ThemeIcon>
+                                  <Text size="sm" fw={600} c="violet.7">
+                                    {message.resources.length} results
+                                  </Text>
+                                </Group>
+                              </Paper>
+                            )}
+                          </Stack>
+                        )}
                     </div>
                   );
                 })}
@@ -475,6 +492,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
               onKeyDown={handleKeyDown}
               onSend={handleSend}
               loading={status !== 'idle'}
+              directAi={directAi}
               models={models}
               selectedModel={model}
               onModelChange={setModel}
@@ -564,6 +582,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
             {!generating && componentPreview && (
               <ComponentPreview
                 code={componentPreview.code}
+                chart={componentPreview.chart}
                 resources={componentPreview.resources}
                 onResourceClick={(ref) => openResource(ref, true)}
               />
@@ -571,7 +590,7 @@ export function ConversationPane(props: ConversationPaneProps): JSX.Element {
           </ScrollArea>
         </div>
       )}
-    </>
+    </div>
   );
 }
 

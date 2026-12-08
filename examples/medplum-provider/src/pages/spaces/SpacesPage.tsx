@@ -22,13 +22,17 @@ export function SpacesPage(): JSX.Element {
 
   const project = medplum.getProject();
   const features = project?.features ?? [];
-  const isEnabled = features.includes('bots') && features.includes('ai');
+  const isEnabled = features.includes('ai');
+  const directAi =
+    isEnabled &&
+    (!features.includes('bots') ||
+      project?.setting?.some((s) => s.name === 'spacesDirectAi' && s.valueBoolean) === true);
 
   const handleNewTopic = (newTopic: Communication): void => {
     navigate(`/Spaces/Communication/${newTopic.id}`)?.catch(console.error);
   };
 
-  const conversation = useSpacesConversation({ topicId, onNewTopic: handleNewTopic });
+  const conversation = useSpacesConversation({ topicId, directAi, onNewTopic: handleNewTopic });
 
   const onSelectedItem = (selectedTopic: Communication): string => {
     return `/Spaces/Communication/${selectedTopic.id}`;
@@ -51,8 +55,8 @@ export function SpacesPage(): JSX.Element {
                 <IconRobotOff size={48} color="var(--mantine-color-gray-5)" />
                 <Title order={3}>Spaces is not available</Title>
                 <Text c="dimmed">
-                  This feature requires both <strong>Bots</strong> and <strong>AI</strong> to be enabled for your
-                  project. Contact your administrator to enable these features.
+                  This feature requires <strong>AI</strong> to be enabled for your project. Contact your administrator
+                  to enable it.
                 </Text>
               </Stack>
             </Paper>

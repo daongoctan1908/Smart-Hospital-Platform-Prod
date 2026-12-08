@@ -88,6 +88,8 @@ import { rotateSecretHandler } from './operations/rotatesecret';
 import { setAccountsHandler } from './operations/set-accounts';
 import { generateSmartHealthCardHandler, verifySmartHealthCardHandler } from './operations/smarthealthcards';
 import { generateSmartHealthLinkHandler, resolveSmartHealthLinkHandler } from './operations/smarthealthlinks';
+import { spacesCancelHandler, spacesConfirmHandler, spacesPreviewHandler } from './operations/spaces-action';
+import { spacesReportHandler } from './operations/spaces-report';
 import { structureDefinitionExpandProfileHandler } from './operations/structuredefinitionexpandprofile';
 import { codeSystemSubsumesOperation } from './operations/subsumes';
 import { updateUserEmailOperation } from './operations/update-user-email';
@@ -441,6 +443,10 @@ function initInternalFhirRouter(): FhirRouter {
 
   // Appointment Scheduling operations
   router.add('GET', '/Appointment/$find', appointmentFindHandler);
+  router.add('POST', '/$spaces-preview', spacesPreviewHandler);
+  router.add('POST', '/$spaces-confirm', spacesConfirmHandler);
+  router.add('POST', '/$spaces-cancel', spacesCancelHandler);
+  router.add('POST', '/$spaces-report', spacesReportHandler);
   router.add('POST', '/Appointment/$book', appointmentBookHandler);
   router.add('POST', '/Appointment/$hold', appointmentHoldHandler);
   router.add('POST', '/Appointment/:id/$cancel', appointmentCancelHandler);

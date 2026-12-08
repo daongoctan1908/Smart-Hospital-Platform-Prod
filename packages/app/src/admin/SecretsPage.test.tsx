@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router';
 import { AppRoutes } from '../AppRoutes';
 import { act, fireEvent, render, screen } from '../test-utils/render';
 
-const medplum = new MockClient();
+let medplum: MockClient;
 
 async function setup(url: string): Promise<void> {
   await act(async () => {
@@ -23,7 +23,8 @@ async function setup(url: string): Promise<void> {
 }
 
 describe('SecretsPage', () => {
-  beforeAll(() => {
+  beforeEach(async () => {
+    medplum = new MockClient();
     medplum.setActiveLoginOverride({
       accessToken: '123',
       refreshToken: '456',
@@ -34,6 +35,8 @@ describe('SecretsPage', () => {
         reference: 'Project/123',
       },
     });
+    const project = await medplum.readResource('Project', '123');
+    await medplum.updateResource(project);
   });
 
   test('Renders', async () => {
@@ -67,5 +70,23 @@ describe('SecretsPage', () => {
 
     // Wait for the toast
     expect(await screen.findByText('Saved')).toBeInTheDocument();
+    const updated = await medplum.readResource('Project', '123', { cache: 'no-cache' });
+    expect(updated.secret).toEqual([{ name: 'foo', valueString: 'bar' }]);
+  });
+
+  test('Keeps a newer secret when a form opened on the previous version is submitted', async () => {
+    const project = await medplum.readResource('Project', '123');
+    await medplum.updateResource({ ...project, secret: [{ name: 'OLD_NAME', valueString: 'test-value' }] });
+    await setup('/admin/secrets');
+    const save = await screen.findByRole('button', { name: 'Save' });
+
+    const concurrent = await medplum.readResource('Project', '123', { cache: 'no-cache' });
+    await medplum.updateResource({ ...concurrent, secret: [{ name: 'OPENAI_API_KEY', valueString: 'test-value' }] });
+    fireEvent.click(save);
+
+    expect(await screen.findByText(/This project changed after you opened Secrets\./)).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    const latest = await medplum.readResource('Project', '123', { cache: 'no-cache' });
+    expect(latest.secret).toEqual([{ name: 'OPENAI_API_KEY', valueString: 'test-value' }]);
   });
 });
